@@ -1,4 +1,4 @@
-# adoc-panel
+# paseo-adoc-panel
 
 A [Paseo](https://paseo.sh) plugin that renders AsciiDoc files (`.adoc`, `.asciidoc`, `.asc`)
 with Paseo's own Markdown presentation. The file is read through Paseo's file capability,
@@ -16,7 +16,7 @@ selection, links and code blocks.
 ## Install
 
 ```sh
-paseo plugin install git:mihkhub/adoc-panel
+paseo plugin install git:mihkhub/paseo-adoc-panel
 ```
 
 (or as a directory source: `paseo plugin install /path/to/adoc-panel`)
