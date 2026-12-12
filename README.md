@@ -4,7 +4,9 @@ A [Paseo](https://paseo.sh) plugin that renders AsciiDoc files (`.adoc`, `.ascii
 with Paseo's own Markdown presentation: the file is read through Paseo's file capability,
 converted to Markdown with [downdoc](https://github.com/opendevise/downdoc), and rendered
 through Paseo's `<Markdown>` component from `@getpaseo/plugin/client/ui` — the same theme,
-selection and link handling used by chat and the built-in Markdown panel.
+selection and link handling used by chat and the built-in Markdown panel. Like the built-in
+Markdown panel, the file panel toggles between a **Preview** of the converted Markdown and the
+raw **Source** (the AsciiDoc as-is). The choice persists on the tab.
 
 ## Install
 
@@ -29,5 +31,5 @@ See OVERVIEW.md and downdoc's README for the full supported-syntax list.
 - `paseo-plugin.json` — identity, version requirement, `npm ci` build step for git installs
 - `package.json` / `package-lock.json` — pinned `downdoc` runtime dependency; host libraries are dev-only
 - `index.client.tsx` — registers the `adoc`/`asciidoc`/`asc` file panel
-- `client/adoc-panel.tsx` — reads the file, converts, renders
+- `client/adoc-panel.tsx` — reads the file, converts, renders; Preview/Source toggle
 - `index.server.ts` — empty server entry (no-op)
