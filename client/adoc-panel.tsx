@@ -1,10 +1,22 @@
-import { type PluginFilePanelProps, useFileText } from "@getpaseo/plugin/client";
-import { Markdown, Loading } from "@getpaseo/plugin/client/ui";
+import {
+  PluginFileConflictError,
+  PluginFileDeletedError,
+  type PluginFilePanelProps,
+  useFileText,
+} from "@getpaseo/plugin/client";
+import { Markdown, Loading, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import downdoc from "downdoc";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ScrollView, Text, TouchableOpacity, View } from "react-native";
 
 type PanelView = "preview" | "source";
+
+interface Draft {
+  /** The disk text the draft was created from. */
+  base: string;
+  /** The in-progress text. */
+  text: string;
+}
 
 /** Reads the persisted view (`{ view: "preview" | "source" }`) from the tab, defaulting to Preview. */
 function readView(state: unknown): PanelView {
@@ -20,28 +32,92 @@ function readView(state: unknown): PanelView {
  * the Markdown through Paseo's own Markdown renderer (the same engine and theme the
  * built-in Markdown panel uses), so the document shows up as Paseo renders prose.
  *
- * Toggles between a Preview of the converted Markdown and the raw Source, like the
- * built-in Markdown panel. The choice persists on the tab.
+ * Toggles between a Preview of the converted Markdown and the editable Source, like
+ * the built-in Markdown panel. Source edits are kept as a draft; Save writes the file
+ * back through the plugin's file capability, Discard throws the draft away, and the
+ * Preview converts the current draft live. Unsaved work is reported through the tab's
+ * modified dot so Paseo asks before closing.
  */
 export function AdocPanel({ file, theme, tab }: PluginFilePanelProps) {
   const text = useFileText(file);
   const [view, setView] = useState<PanelView>(() => readView(tab.state));
+  const [draft, setDraft] = useState<Draft | null>(null);
+  const [saved, setSaved] = useState<string | null>(null);
+  const [conflict, setConflict] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const toast = useToast();
+
+  const draftRef = useRef<Draft | null>(null);
+  draftRef.current = draft;
+
+  // External disk changes (another process wrote the file) — ours never notify.
+  useEffect(() => {
+    return file.watch((event) => {
+      if (event.type !== "changed") return;
+      // Whatever we wrote is no longer on disk.
+      setSaved(null);
+      if (draftRef.current) setConflict(true);
+    });
+  }, [file]);
+
+  const dirty = draft !== null;
+
+  // Unsaved-work tracking: the tab's dot and Paseo's close prompt.
+  useEffect(() => {
+    tab.setModified(dirty);
+    return () => tab.setModified(false);
+  }, [dirty, tab]);
+
+  const ready = text.status === "ready";
+  const doc = draft?.text ?? saved ?? (ready ? text.text : "");
+
+  const converted = useMemo((): { markdown: string } | { error: string } | null => {
+    if (!ready) return null;
+    try {
+      // downdoc expects LF endings; normalize CRLF first.
+      const normalized = doc.replace(/\r\n/g, "\n");
+      return { markdown: downdoc(normalized) };
+    } catch (cause) {
+      return { error: cause instanceof Error ? cause.message : String(cause) };
+    }
+  }, [ready, doc]);
 
   const switchView = (next: PanelView) => {
     setView(next);
     tab.setState({ view: next });
   };
 
-  const converted = useMemo((): { markdown: string } | { error: string } | null => {
-    if (text.status !== "ready") return null;
+  const applyDraft = (next: string) => {
+    setDraft((d) => (d ? { base: d.base, text: next } : { base: doc, text: next }));
+  };
+
+  const save = async (force = false) => {
+    if (!draft || saving) return;
+    setSaving(true);
     try {
-      // downdoc expects LF endings; normalize CRLF first.
-      const normalized = text.text.replace(/\r\n/g, "\n");
-      return { markdown: downdoc(normalized) };
-    } catch (cause) {
-      return { error: cause instanceof Error ? cause.message : String(cause) };
+      await file.writeText(draft.text, force ? { force: true } : undefined);
+      setSaved(draft.text);
+      setDraft(null);
+      setConflict(false);
+      toast.show("Saved", { variant: "success" });
+    } catch (err) {
+      if (err instanceof PluginFileConflictError) {
+        // Disk changed; keep the draft and the banner.
+        setConflict(true);
+      } else if (!(err instanceof PluginFileDeletedError)) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
+      // PluginFileDeletedError: the file is gone; the hook flips to the error view.
+    } finally {
+      setSaving(false);
     }
-  }, [text]);
+  };
+
+  const discard = () => {
+    setDraft(null);
+    setSaved(null);
+    setConflict(false);
+  };
 
   if (text.status === "error") {
     return (
@@ -60,13 +136,29 @@ export function AdocPanel({ file, theme, tab }: PluginFilePanelProps) {
 
   const conversionError = "error" in converted ? converted.error : null;
   const markdown = conversionError !== null ? null : (converted as { markdown: string }).markdown;
+  const showBanner = conflict && draft !== null;
+  const lineCount = doc.split("\n").length;
+
+  const primaryButton = {
+    backgroundColor: theme.colors.accent,
+    borderRadius: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  } as const;
+  const ghostButton = {
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+    borderRadius: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  } as const;
 
   return (
     <View style={{ flex: 1 }}>
       <View
         style={{
           flexDirection: "row",
-          justifyContent: "flex-end",
+          justifyContent: "space-between",
           alignItems: "center",
           paddingHorizontal: 16,
           paddingTop: 12,
@@ -113,24 +205,154 @@ export function AdocPanel({ file, theme, tab }: PluginFilePanelProps) {
             );
           })}
         </View>
+
+        {draft !== null && (
+          <View style={{ flexDirection: "row", gap: 8 }}>
+            <TouchableOpacity
+              accessibilityRole="button"
+              onPress={discard}
+              disabled={saving}
+              style={{
+                ...ghostButton,
+                opacity: saving ? 0.5 : 1,
+              }}
+            >
+              <Text style={{ fontSize: 12, color: theme.colors.foreground }}>Discard</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              accessibilityRole="button"
+              onPress={() => save(false)}
+              disabled={saving}
+              style={{
+                ...primaryButton,
+                opacity: saving ? 0.5 : 1,
+              }}
+            >
+              <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.accentForeground }}>
+                {saving ? "Saving…" : "Save"}
+              </Text>
+            </TouchableOpacity>
+          </View>
+        )}
       </View>
 
       {view === "source" ? (
-        <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 16 }} showsVerticalScrollIndicator>
-          <Text
-            selectable
-            style={{
-              fontFamily: "monospace",
-              fontSize: 12,
-              lineHeight: 20,
-              color: theme.colors.foreground,
-            }}
+        <View style={{ flex: 1 }}>
+          {showBanner && (
+            <View
+              style={{
+                marginHorizontal: 16,
+                marginBottom: 8,
+                borderWidth: 1,
+                borderColor: theme.colors.statusWarning,
+                borderRadius: 8,
+                backgroundColor: theme.colors.surface1,
+                padding: 12,
+              }}
+            >
+              <Text style={{ color: theme.colors.statusWarning, fontSize: 13, fontWeight: "600" }}>
+                File changed on disk
+              </Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, marginTop: 4 }}>
+                The file was changed since you started editing. Save anyway to overwrite it, or
+                discard your changes and reload.
+              </Text>
+              <View
+                style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end", marginTop: 10 }}
+              >
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  onPress={discard}
+                  disabled={saving}
+                  style={{ ...ghostButton, opacity: saving ? 0.5 : 1 }}
+                >
+                  <Text style={{ fontSize: 12, color: theme.colors.foreground }}>Discard & reload</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  onPress={() => save(true)}
+                  disabled={saving}
+                  style={{ ...primaryButton, opacity: saving ? 0.5 : 1 }}
+                >
+                  <Text
+                    style={{ fontSize: 12, fontWeight: "600", color: theme.colors.accentForeground }}
+                  >
+                    Save anyway
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          )}
+          <ScrollView
+            style={{ flex: 1 }}
+            contentContainerStyle={{ flexGrow: 1 }}
+            showsVerticalScrollIndicator
           >
-            {text.text}
-          </Text>
-        </ScrollView>
+            <View style={{ flex: 1, flexDirection: "row", paddingHorizontal: 16 }}>
+              <View
+                accessibilityElementsHidden
+                importantForAccessibility="no-hide-descendants"
+                style={{
+                  width: 36,
+                  flexShrink: 0,
+                  paddingTop: 8,
+                  paddingBottom: 16,
+                  paddingRight: 8,
+                  borderRightWidth: 1,
+                  borderRightColor: theme.colors.border,
+                }}
+              >
+                {Array.from({ length: lineCount }, (_, i) => (
+                  <Text
+                    key={i + 1}
+                    style={{
+                      fontFamily: "monospace",
+                      fontSize: 12,
+                      lineHeight: 20,
+                      textAlign: "right",
+                      color: theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {i + 1}
+                  </Text>
+                ))}
+              </View>
+              <TextInput
+                accessibilityLabel="AsciiDoc source"
+                accessibilityHint="Edit the AsciiDoc source. Use Save to write changes back to the file."
+                multiline
+                value={doc}
+                onChangeText={applyDraft}
+                autoCapitalize="none"
+                autoCorrect={false}
+                spellCheck={false}
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  paddingHorizontal: 0,
+                  paddingLeft: 12,
+                  paddingTop: 8,
+                  paddingBottom: 16,
+                  fontFamily: "monospace",
+                  fontSize: 12,
+                  lineHeight: 20,
+                  color: theme.colors.foreground,
+                  textAlignVertical: "top",
+                  backgroundColor: "transparent",
+                  borderWidth: 0,
+                }}
+                placeholder="Empty document"
+                placeholderTextColor={theme.colors.foregroundMuted}
+              />
+            </View>
+          </ScrollView>
+        </View>
       ) : markdown !== null ? (
-        <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 16 }} showsVerticalScrollIndicator>
+        <ScrollView
+          style={{ flex: 1 }}
+          contentContainerStyle={{ padding: 16 }}
+          showsVerticalScrollIndicator
+        >
           <Markdown>{markdown}</Markdown>
         </ScrollView>
       ) : (
@@ -138,7 +360,14 @@ export function AdocPanel({ file, theme, tab }: PluginFilePanelProps) {
           <Text style={{ color: theme.colors.statusDanger, textAlign: "center" }}>
             AsciiDoc → Markdown conversion failed
           </Text>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, marginTop: 8, textAlign: "center" }}>
+          <Text
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: 12,
+              marginTop: 8,
+              textAlign: "center",
+            }}
+          >
             {conversionError}
           </Text>
         </View>
