@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { useRpc, useWorkspace, useWorkspaceLayout, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { copyText, FlatList, Loading, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { z } from "zod";
-import { asciidocConvertMarkdownRpc, type Diagnostic } from "../shared/contracts.ts";
+import { PLUGIN_VERSION, asciidocConvertMarkdownRpc, type Diagnostic } from "../shared/contracts.ts";
 import { SegmentControl, SeverityBadge, ToolbarButton } from "./adoc-modals.tsx";
 import { useWorkspaceIndex } from "./use-adoc-document";
 import {
@@ -133,10 +133,14 @@ export function AsciiDocExplorerPanel({ theme, host, layout, workspaceId, params
     try { openFile(workspaceLayout, path, line); }
     catch (reason) { toast.error(errorMessage(reason)); }
   }
-  if (!directory || !indexKey) return <Text style={styles.muted}>Workspace unavailable.</Text>;
+  if (!directory || !indexKey) return <View style={{ gap: 6, padding: layout.compact ? 8 : 12 }}>
+    <Text style={styles.muted}>Workspace unavailable.</Text>
+    <Text accessibilityLabel={`Paseo AsciiDoc version ${PLUGIN_VERSION}`} style={styles.versionBadge}>{`v${PLUGIN_VERSION}`}</Text>
+  </View>;
   return <View style={{ ...pane, backgroundColor: theme.colors.surface0, padding: layout.compact ? 8 : 12, gap: 8 }}>
     <View style={row}>
       <Text numberOfLines={1} style={[styles.title, { flex: 1 }]}>{workspace.name}</Text>
+      <Text accessibilityLabel={`Paseo AsciiDoc version ${PLUGIN_VERSION}`} style={[styles.versionBadge, { alignSelf: "center" }]}>{`v${PLUGIN_VERSION}`}</Text>
       <ToolbarButton theme={theme} icon="RefreshCw" disabled={loading} label={loading ? "Indexing…" : "Refresh"}
         onPress={() => invalidateWorkspaceIndex(indexKey)} />
     </View>

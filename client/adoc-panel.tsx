@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { useActionHandler, useActionScope, useSettings, type PluginFilePanelProps } from "@getpaseo/plugin/client";
 import { HtmlFrame, Loading, Markdown, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { z } from "zod";
-import { asciidocSettings, AsciiDocSettingsSchema, LayoutModeSchema, type LayoutMode, type OutlineNode } from "../shared/contracts.ts";
+import { PLUGIN_VERSION, asciidocSettings, AsciiDocSettingsSchema, LayoutModeSchema, type LayoutMode, type OutlineNode } from "../shared/contracts.ts";
 import { AuthorMenu, Diagnostics, SegmentControl, ToolbarButton } from "./adoc-modals.tsx";
 import { useAdocDocument } from "./use-adoc-document";
 import {
@@ -234,6 +234,7 @@ function FilePanel(props: PluginFilePanelProps) {
         Antora · {[antora.componentName, antora.moduleName].filter(Boolean).join(" / ")}
       </Text>}
       <Text style={styles.muted}>.asciidoctorconfig · {remote?.configFiles.length ?? "—"}</Text>
+      <Text accessibilityLabel={`Paseo AsciiDoc version ${PLUGIN_VERSION}`} style={[styles.versionBadge, { alignSelf: "center" }]}>{`v${PLUGIN_VERSION}`}</Text>
       {!!error && warning(`Local preview · ${error}`)}
       {(config.status === "error" || config.status === "invalid") && warning(`Settings unavailable · ${config.error}`)}
     </ScrollView>

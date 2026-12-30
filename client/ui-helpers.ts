@@ -20,6 +20,8 @@ export function stylesFor(theme: Theme) {
   return {
     text,
     muted: { color: c.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 },
+    versionBadge: { color: c.foregroundMuted, backgroundColor: c.surface2, borderColor: c.border, borderWidth: 1,
+      borderRadius: 999, paddingHorizontal: 6, paddingVertical: 2, fontSize: theme.fontSize?.sm ?? 12, alignSelf: "flex-start" },
     title: { ...text, fontWeight: "600" },
     code: { color: c.foreground, fontFamily: "monospace", fontSize: theme.fontSize?.code ?? 13 },
     input: { ...text, backgroundColor: c.surface1, borderColor: c.border, borderWidth: 1, borderRadius: 6, padding: 9 },

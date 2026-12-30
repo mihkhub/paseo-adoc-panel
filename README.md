@@ -196,3 +196,15 @@ npm test           # Node 24 native TypeScript: node --test tests/*.test.ts
 ```
 
 For a manual check, edit the sample above, switch renderers, follow a section link, introduce a Markdown heading and apply its fix. Save, refresh the workspace index and export HTML. Verify both narrow and wide layouts, and check that the preview offers no Run control with execution disabled.
+
+### Versioning and releases
+
+The plugin version is shown at runtime in Paseo under **Settings → Plugins → AsciiDoc**, in **AsciiDoc Explorer**, and in the **AsciiDoc** file panel status bar.
+
+The version has a single source of truth synchronized across [package.json](package.json) (`version`), [package-lock.json](package-lock.json), [shared/contracts.ts](shared/contracts.ts) (`PLUGIN_VERSION` and `PLUGIN_ID`), [paseo-plugin.json](paseo-plugin.json) (`id`) and [CHANGELOG.md](CHANGELOG.md). `tests/plugin-version.test.ts` verifies that these stay in sync.
+
+To release a new version:
+
+1. Bump the version in `package.json`, `package-lock.json`, [shared/contracts.ts](shared/contracts.ts) and [CHANGELOG.md](CHANGELOG.md).
+2. Run `npm run typecheck && npm test`.
+3. Commit the changes and create the tag `v<version>`.

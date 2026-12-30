@@ -4,9 +4,9 @@ import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import {
   Loading, SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
-import { asciidocSettings, type AsciiDocSettings } from "../shared/contracts.ts";
+import { PLUGIN_ID, PLUGIN_VERSION, asciidocSettings, type AsciiDocSettings } from "../shared/contracts.ts";
 import { INSPECTION_CATALOG } from "../shared/asciidoc-inspections.ts";
-import { stylesFor } from "./ui-helpers.ts";
+import { pane, stylesFor } from "./ui-helpers.ts";
 
 function choices<T extends string>(...values: T[]) {
   return values.map(value => ({ value, label: value === "html" ? "HTML" : value[0].toUpperCase() + value.slice(1) }));
@@ -33,8 +33,12 @@ export function AsciiDocSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       {confirm && <SettingsAction label="Keep current preferences" actionLabel="Cancel" onPress={() => setConfirm(false)} />}
     </SettingsCard>
   </SettingsSection>;
-  if (settings.status === "loading") return <Loading />;
-  if (settings.status !== "ready") return <View>
+  if (settings.status === "loading") return <View style={{ ...pane, gap: 12 }}>
+    <Loading />
+    <Text accessibilityLabel={`Paseo AsciiDoc version ${PLUGIN_VERSION}`} style={styles.versionBadge}>{`Paseo AsciiDoc v${PLUGIN_VERSION}`}</Text>
+  </View>;
+  if (settings.status !== "ready") return <View style={{ gap: 8 }}>
+    <Text accessibilityLabel={`Paseo AsciiDoc version ${PLUGIN_VERSION}`} style={styles.versionBadge}>{`Paseo AsciiDoc v${PLUGIN_VERSION}`}</Text>
     <SettingsCard><SettingsAction label="Cannot load AsciiDoc settings" error={settings.saveError ?? settings.error}
       actionLabel="Retry" onPress={settings.reload} /></SettingsCard>
     {settings.status === "invalid" && reset}
@@ -112,6 +116,16 @@ export function AsciiDocSettingsScreen({ theme, layout }: PluginSurfaceProps) {
         <SettingsAction label="Add or replace attribute" actionLabel="Apply" disabled={!valid || busy} onPress={async () => {
           if (valid && await update({ customAttributes: { ...s.customAttributes, [attr[1]]: attr[2] } })) clearInput();
         }} />
+      </SettingsCard>
+    </SettingsSection>
+    <SettingsSection title="About">
+      <SettingsCard>
+        <SettingsRow label="Version">
+          <Text accessibilityLabel={`Paseo AsciiDoc version ${PLUGIN_VERSION}`} style={styles.muted}>{`Paseo AsciiDoc v${PLUGIN_VERSION}`}</Text>
+        </SettingsRow>
+        <SettingsRow label="Plugin ID">
+          <Text style={styles.muted}>{PLUGIN_ID}</Text>
+        </SettingsRow>
       </SettingsCard>
     </SettingsSection>
     {reset}
