@@ -1,9 +1,9 @@
 {
   "id": "adoc-panel",
-  "name": "Paseo AsciiDoc panel",
-  "description": "Renders AsciiDoc files through Paseo's Markdown renderer.",
+  "name": "Paseo AsciiDoc",
+  "description": "Pure TypeScript AsciiDoc IDE plugin for Paseo: live split preview, 19 inspections with quick fixes, formatter, table editor, Antora support, workspace symbol explorer, Markdown conversion, and HTML/PDF/DOCX export.",
   "requirements": {
-    "paseo": ">=0.19.2"
-  },
-  "build": [["npm", "ci", "--omit=dev", "--ignore-scripts"]]
+    "paseo": ">=0.22.0",
+    "app": ">0.19.2"
+  }
 }
