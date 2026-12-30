@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useActionHandler, useActionScope, useSettings, type PluginFilePanelProps } from "@getpaseo/plugin/client";
-import { HtmlFrame, Loading, Markdown, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { copyText, HtmlFrame, Icon, Loading, Markdown, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { z } from "zod";
-import { PLUGIN_VERSION, asciidocSettings, AsciiDocSettingsSchema, LayoutModeSchema, type LayoutMode, type OutlineNode } from "../shared/contracts.ts";
+import {
+  PLUGIN_VERSION, PLUGIN_VERSION_LABEL, asciidocSettings, AsciiDocSettingsSchema, LayoutModeSchema,
+  type LayoutMode, type OutlineNode,
+} from "../shared/contracts.ts";
 import { AuthorMenu, Diagnostics, SegmentControl, ToolbarButton } from "./adoc-modals.tsx";
 import { useAdocDocument } from "./use-adoc-document";
 import {
-  buildGutterNumbers, errorMessage, getCursorLineCol, normalizeEditorInput, pane, previewImageOrigins, row,
-  smartEnterChange, stylesFor, wrap, type Selection, type Theme,
+  buildGutterNumbers, errorMessage, formatVersionDiagnostic, getCursorLineCol, normalizeEditorInput, pane,
+  previewImageOrigins, row, smartEnterChange, stylesFor, wrap, type Selection, type Theme,
 } from "./ui-helpers.ts";
 
 const fallbackSettings = AsciiDocSettingsSchema.parse({ safeMode: "secure" });
@@ -16,9 +19,6 @@ const tabSchema = z.object({
   layoutMode: LayoutModeSchema.optional(), showOutline: z.boolean().optional(), showDiagnostics: z.boolean().optional(),
   zoomPercent: z.number().min(50).max(200).optional(),
 });
-const formats = [
-  ["bold", "Bold"], ["italic", "Italic"], ["mono", "Mono"], ["highlight", "Highlight"], ["strikethrough", "Strike"],
-] as const;
 
 function Outline({ nodes, theme, line, jump }: { nodes: OutlineNode[]; theme: Theme; line: number; jump(line: number): void }) {
   const styles = stylesFor(theme);
@@ -114,12 +114,12 @@ function SourceEditor({ theme, source, selection, setSelection, onChange, softWr
   </ScrollView>;
 }
 
-export function AdocPanel(props: PluginFilePanelProps) {
+export function AdocPanel(props: PluginFilePanelProps & { onOpenSettings?: () => void }) {
   return <FilePanel key={props.file.path} {...props} />;
 }
 
-function FilePanel(props: PluginFilePanelProps) {
-  const { tab, theme, layout } = props;
+function FilePanel(props: PluginFilePanelProps & { onOpenSettings?: () => void }) {
+  const { tab, theme, layout, onOpenSettings } = props;
   const toast = useToast();
   const styles = stylesFor(theme);
   const config = useSettings(asciidocSettings);
@@ -188,18 +188,26 @@ function FilePanel(props: PluginFilePanelProps) {
     <ScrollView horizontal style={{ flexGrow: 0, flexShrink: 0 }} contentContainerStyle={styles.bar} keyboardShouldPersistTaps="always">
       <SegmentControl<LayoutMode> theme={theme} options={["editor", "split", "preview"]} value={layoutMode} onChange={setLayout} />
       {button(saving ? "Saving…" : "Save", () => buffer.save(), dirty, !dirty || saving || conflict || deleted, "Save")}
-      {button("Discard", buffer.reload, false, !dirty || saving || deleted || conflict)}
-      {formats.map(([kind, label]) => button(label, () => inline(kind)))}
-      {button("Title", title)}{button("Link", () => setMenu("link"))}
-      {button("Table", () => setMenu("table"), false, false, "Table")}
-      {button("Refactor & Format", () => setMenu("refactor"))}
-      {button("Insert", () => setMenu("insert"), false, false, "Plus")}
+      {dirty && button("Discard", buffer.reload, false, saving || deleted || conflict, "RotateCcw")}
+      {layoutMode !== "preview" && !layout.compact && <>
+        {button("Bold", () => inline("bold"), false, false, "Bold")}
+        {button("Italic", () => inline("italic"), false, false, "Italic")}
+        {button("Mono", () => inline("mono"), false, false, "Code")}
+        {button("Title", title, false, false, "Heading")}
+        {button("Link", () => setMenu("link"), false, false, "Link")}
+      </>}
+      {layoutMode !== "preview" && button("Format", () => setMenu("format"), false, false, "Type")}
+      {layoutMode !== "preview" && button("Table", () => setMenu("table"), false, false, "Table")}
+      {layoutMode !== "preview" && button("Insert", () => setMenu("insert"), false, false, "Plus")}
+      {layoutMode !== "preview" && button("Tools", () => setMenu("refactor"), false, false, "WandSparkles")}
       {button("Outline", toggleOutline, showOutline, false, "ListTree")}
       {button(`Diagnostics · ${issues}`, toggleDiagnostics, showDiagnostics, false, "TriangleAlert")}
       {button("Export", () => setMenu("export"), false, false, "Download")}
-      {button("−", () => zoom(zoomPercent - 10), false, !useFrame || zoomPercent <= 50)}
-      {button(`${zoomPercent}%`, () => zoom(100), false, !useFrame)}
-      {button("+", () => zoom(zoomPercent + 10), false, !useFrame || zoomPercent >= 200)}
+      {layoutMode !== "editor" && useFrame && <>
+        {button("−", () => zoom(zoomPercent - 10), false, zoomPercent <= 50, "ZoomOut")}
+        {button(`${zoomPercent}%`, () => zoom(100), false, false, "RotateCcw")}
+        {button("+", () => zoom(zoomPercent + 10), false, zoomPercent >= 200, "ZoomIn")}
+      </>}
     </ScrollView>
     {banner}
     <View style={{ ...pane, flexDirection: layout.compact ? "column" : "row" }}>
@@ -225,19 +233,38 @@ function FilePanel(props: PluginFilePanelProps) {
       </View>
     </View>
     {showDiagnostics && <Diagnostics theme={theme} issues={diagnostics} warnings={warnings} jump={jump} fix={editor.fix} source={source} />}
-    <ScrollView horizontal style={{ flexGrow: 0, flexShrink: 0 }} contentContainerStyle={styles.bar} keyboardShouldPersistTaps="handled">
-      <Text style={styles.muted}>{line}:{col}</Text>
-      {crumbs.map(crumb => <Pressable key={crumb.id} accessibilityRole="button" onPress={() => jump(crumb.line)}>
-        <Text style={styles.muted}>› {crumb.title}</Text>
-      </Pressable>)}
-      {antora?.isAntora && <Text style={{ ...styles.muted, color: theme.colors.accent }}>
-        Antora · {[antora.componentName, antora.moduleName].filter(Boolean).join(" / ")}
-      </Text>}
-      <Text style={styles.muted}>.asciidoctorconfig · {remote?.configFiles.length ?? "—"}</Text>
-      <Text accessibilityLabel={`Paseo AsciiDoc version ${PLUGIN_VERSION}`} style={[styles.versionBadge, { alignSelf: "center" }]}>{`v${PLUGIN_VERSION}`}</Text>
-      {!!error && warning(`Local preview · ${error}`)}
-      {(config.status === "error" || config.status === "invalid") && warning(`Settings unavailable · ${config.error}`)}
-    </ScrollView>
+    {(!!error || config.status === "error" || config.status === "invalid") &&
+      <View style={{ ...wrap, paddingHorizontal: 8, paddingVertical: 6, backgroundColor: theme.colors.surface1,
+        borderTopWidth: 1, borderColor: theme.colors.border }}>
+        {!!error && warning(`Local preview · ${error}`)}
+        {(config.status === "error" || config.status === "invalid") && warning(`Settings unavailable · ${config.error}`)}
+      </View>}
+    <View style={styles.bar}>
+      <ScrollView horizontal style={{ flex: 1, minWidth: 0 }} contentContainerStyle={row} keyboardShouldPersistTaps="handled">
+        <Text style={styles.muted}>{line}:{col}</Text>
+        {crumbs.map(crumb => <Pressable key={crumb.id} accessibilityRole="button" onPress={() => jump(crumb.line)} hitSlop={6}>
+          <Text numberOfLines={1} style={styles.muted}>› {crumb.title}</Text>
+        </Pressable>)}
+        {antora?.isAntora && <Text style={{ ...styles.muted, color: theme.colors.accent }}>
+          Antora · {[antora.componentName, antora.moduleName].filter(Boolean).join(" / ")}
+        </Text>}
+        {(remote?.configFiles.length ?? 0) > 0 && <Text style={styles.muted}>.asciidoctorconfig · {remote?.configFiles.length}</Text>}
+      </ScrollView>
+      <Pressable accessibilityRole="button" accessibilityLabel={`Paseo AsciiDoc version ${PLUGIN_VERSION}`}
+        style={[styles.versionBadge, { alignSelf: "center" }]} onPress={() => {
+          void copyText(formatVersionDiagnostic(props.host.label, layout.platform)).then(
+            () => toast.show("Copied plugin version info"),
+            reason => toast.error(errorMessage(reason)),
+          );
+        }}>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>{PLUGIN_VERSION_LABEL}</Text>
+      </Pressable>
+      {onOpenSettings && <Pressable accessibilityRole="button" accessibilityLabel="Open AsciiDoc settings" onPress={onOpenSettings}
+        style={({ pressed }) => ({ ...row, paddingHorizontal: 8, minHeight: 32, borderRadius: 6,
+          backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1 })}>
+        <Icon name="Settings" size={theme.fontSize?.base ?? 14} color={theme.colors.foreground} />
+      </Pressable>}
+    </View>
     {menu && <AuthorMenu key={menu} theme={theme} menu={menu} editor={editor} />}
   </View>;
 }

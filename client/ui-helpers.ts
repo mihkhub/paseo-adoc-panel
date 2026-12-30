@@ -2,9 +2,12 @@ import type { PluginHostProps, PluginWorkspaceLayout } from "@getpaseo/plugin/cl
 import type { z } from "zod";
 import { buildOutline, getBreadcrumbsFromOutline, parseAsciiDoc, type AsciiDocDocument } from "../shared/asciidoc-ast.ts";
 import { applySmartEnter, type CompletionItem, type TextEditResult } from "../shared/asciidoc-editing.ts";
-import { INSPECTION_CATALOG, runInspections } from "../shared/asciidoc-inspections.ts";
+import { INSPECTION_CATALOG, INSPECTION_CATEGORIES, runInspections, type InspectionCategory } from "../shared/asciidoc-inspections.ts";
 import { renderAsciiDocHtml, renderAsciiDocToMarkdown, type HtmlRenderOptions } from "../shared/asciidoc-renderer.ts";
-import type { asciidocIndexWorkspaceRpc, asciidocRenderPreviewRpc, AsciiDocSettings, SafeMode } from "../shared/contracts.ts";
+import {
+  PLUGIN_DISPLAY_NAME, PLUGIN_ID, PLUGIN_VERSION_LABEL,
+  type asciidocIndexWorkspaceRpc, type asciidocRenderPreviewRpc, type AsciiDocSettings, type SafeMode,
+} from "../shared/contracts.ts";
 
 export type Theme = PluginHostProps["theme"];
 export type Selection = { start: number; end: number };
@@ -13,6 +16,65 @@ export type Preview = z.output<typeof asciidocRenderPreviewRpc.output>;
 export const row = { flexDirection: "row", alignItems: "center", gap: 6 } as const;
 export const wrap = { ...row, flexWrap: "wrap" } as const;
 export const pane = { flex: 1, minWidth: 0, minHeight: 0 } as const;
+
+export function formatVersionDiagnostic(hostLabel?: string, platform?: string): string {
+  const parts = [`${PLUGIN_DISPLAY_NAME} ${PLUGIN_VERSION_LABEL} (${PLUGIN_ID})`];
+  for (const part of [hostLabel, platform]) {
+    const trimmed = part?.trim();
+    if (trimmed) parts.push(trimmed);
+  }
+  return parts.join(" · ");
+}
+
+type InspectionRule = typeof INSPECTION_CATALOG[number];
+export type InspectionSummaryGroup = {
+  id: InspectionCategory;
+  label: string;
+  total: number;
+  enabledCount: number;
+  rules: readonly InspectionRule[];
+};
+
+export function summarizeInspections(disabledInspections: readonly string[]) {
+  const disabled = new Set(disabledInspections);
+  let total = 0;
+  let enabledCount = 0;
+  const groups = INSPECTION_CATEGORIES.map(({ id, label }) => {
+    const rules = INSPECTION_CATALOG.filter(rule => rule.category === id);
+    const groupEnabled = rules.filter(rule => !disabled.has(rule.id)).length;
+    total += rules.length;
+    enabledCount += groupEnabled;
+    return { id, label, total: rules.length, enabledCount: groupEnabled, rules };
+  });
+  return { total, enabledCount, groups };
+}
+
+export type InspectionPreset = "all" | "errors" | "none";
+
+export function applyInspectionPreset(preset: InspectionPreset): string[] {
+  if (preset === "all") return [];
+  if (preset === "errors") return INSPECTION_CATALOG.filter(rule => rule.defaultSeverity !== "error").map(rule => rule.id);
+  return INSPECTION_CATALOG.map(rule => rule.id);
+}
+
+export function parseCustomAttributeInput(raw: string): { key: string; value: string } | null {
+  const match = /^:([\p{L}\p{N}_][\p{L}\p{N}_.-]*):[ \t]*(.*)$/u.exec(raw.trim());
+  if (!match) return null;
+  const [, key, value] = match;
+  if (key === "__proto__" || key === "constructor" || key === "prototype") return null;
+  return { key, value };
+}
+
+export function formatTabCountLabel(label: string, count: number): string {
+  return count > 0 ? `${label} (${count})` : label;
+}
+
+export function defaultConvertOutputPath(filePath: string, pasted: boolean): string {
+  if (pasted) return "pasted.adoc";
+  const path = filePath.trim();
+  if (!path) return "";
+  return /\.(?:md|markdown)$/i.test(path) ? path.replace(/\.(?:md|markdown)$/i, ".adoc") : `${path}.adoc`;
+}
 
 export function stylesFor(theme: Theme) {
   const c = theme.colors;

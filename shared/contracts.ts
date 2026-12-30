@@ -6,8 +6,10 @@ export type { OutlineNode };
 /** Plugin identifier; must match package.json "name" and paseo-plugin.json "id". */
 export const PLUGIN_ID = "adoc-panel";
 /** Plugin version; must stay in sync with package.json "version". */
-export const PLUGIN_VERSION = "0.2.0";
+export const PLUGIN_VERSION = "0.3.0";
 export const PLUGIN_VERSION_LABEL = `v${PLUGIN_VERSION}`;
+export const PLUGIN_DISPLAY_NAME = "Paseo AsciiDoc";
+export const PLUGIN_REPOSITORY_URL = "https://github.com/mihkhub/paseo-adoc-panel";
 export const ASCIIDOC_SETTINGS_ID = "asciidoc-settings";
 export const ASCIIDOC_FILE_PANEL_ID = "asciidoc";
 export const ASCIIDOC_EXPLORER_PANEL_ID = "asciidoc-explorer";

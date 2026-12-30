@@ -4,31 +4,39 @@ import {
 } from "./asciidoc-ast.ts";
 import type { AntoraContext, Diagnostic, QuickFix } from "./contracts.ts";
 
-function rule<Id extends string>(id: Id, displayName: string, description: string,
+export type InspectionCategory = "structure" | "attributes" | "references" | "macros";
+export const INSPECTION_CATEGORIES = [
+  { id: "structure", label: "Structure & Formatting" },
+  { id: "attributes", label: "Attributes & Descriptions" },
+  { id: "references", label: "Anchors, Links & Antora" },
+  { id: "macros", label: "Macros & Passthroughs" },
+] as const;
+
+function rule<Id extends string>(category: InspectionCategory, id: Id, displayName: string, description: string,
   defaultSeverity: Diagnostic["severity"] = "warning", defaultEnabled = true) {
-  return { id, displayName, description, defaultSeverity, defaultEnabled };
+  return { id, displayName, description, defaultSeverity, defaultEnabled, category };
 }
 
 export const INSPECTION_CATALOG = [
-  rule("AsciiDocHeadingStyle", "Heading style", "Use a single-line AsciiDoc heading with leading equals signs."),
-  rule("AsciiDocPageBreak", "Page break", "Write a page break as <<<."),
-  rule("AsciiDocHorizontalRule", "Horizontal rule", "Write a thematic break as three apostrophes."),
-  rule("AsciiDocAttributeContinuation", "Attribute continuation", "Continue an attribute value with a space and a backslash."),
-  rule("AsciiDocListingStyle", "Listing style", "Use listing delimiters (----) for source code."),
-  rule("AsciiDocAnchorWithoutId", "Empty anchor", "An anchor must have an ID."),
-  rule("AsciiDocLinkResolve", "Unresolved reference", "The referenced anchor or resource cannot be found.", "error"),
-  rule("AsciiDocReferencePattern", "Invalid reference ID", "Use a valid AsciiDoc ID without spaces or reserved characters.", "error"),
-  rule("AsciiDocDescriptionLength", "Description length", "Keep the page description to 155 characters or fewer."),
-  rule("AsciiDocDescriptionExists", "Missing description", "Add a :description: attribute to this Antora page.", "warning", false),
-  rule("AsciiDocXrefWithFileExtension", "Missing page extension", "Include the .adoc extension in Antora page references."),
-  rule("AsciiDocXrefWithNaturalCrossReference", "Natural cross reference", "Reference the section ID instead of its title."),
-  rule("AsciiDocXrefToPageAlias", "Reference to a page alias", "Reference the canonical page instead of its alias."),
-  rule("AsciiDocInterDocumentShorthandXref", "Inter-document shorthand", "Use the xref macro for references to another document."),
-  rule("AsciiDocBlockMacroShouldBeInlineMacro", "Inline macro syntax", "Use one colon for an inline macro."),
-  rule("AsciiDocInlineMacroShouldBeBlockOrPreprocessorMacro", "Block macro syntax", "Use two colons for a block or preprocessor macro."),
-  rule("AsciiDocAttributeShouldBeDefined", "Undefined attribute", "Define the attribute before referencing it."),
-  rule("AsciiDocObsoletePassthrough", "Obsolete passthrough", "Replace double-dollar passthroughs with triple plus signs."),
-  rule("AsciiDocUnresolvedAntoraModule", "Unknown Antora module", "The referenced Antora component or module cannot be found.", "error"),
+  rule("structure", "AsciiDocHeadingStyle", "Heading style", "Use a single-line AsciiDoc heading with leading equals signs."),
+  rule("structure", "AsciiDocPageBreak", "Page break", "Write a page break as <<<."),
+  rule("structure", "AsciiDocHorizontalRule", "Horizontal rule", "Write a thematic break as three apostrophes."),
+  rule("attributes", "AsciiDocAttributeContinuation", "Attribute continuation", "Continue an attribute value with a space and a backslash."),
+  rule("structure", "AsciiDocListingStyle", "Listing style", "Use listing delimiters (----) for source code."),
+  rule("references", "AsciiDocAnchorWithoutId", "Empty anchor", "An anchor must have an ID."),
+  rule("references", "AsciiDocLinkResolve", "Unresolved reference", "The referenced anchor or resource cannot be found.", "error"),
+  rule("references", "AsciiDocReferencePattern", "Invalid reference ID", "Use a valid AsciiDoc ID without spaces or reserved characters.", "error"),
+  rule("attributes", "AsciiDocDescriptionLength", "Description length", "Keep the page description to 155 characters or fewer."),
+  rule("attributes", "AsciiDocDescriptionExists", "Missing description", "Add a :description: attribute to this Antora page.", "warning", false),
+  rule("references", "AsciiDocXrefWithFileExtension", "Missing page extension", "Include the .adoc extension in Antora page references."),
+  rule("references", "AsciiDocXrefWithNaturalCrossReference", "Natural cross reference", "Reference the section ID instead of its title."),
+  rule("references", "AsciiDocXrefToPageAlias", "Reference to a page alias", "Reference the canonical page instead of its alias."),
+  rule("references", "AsciiDocInterDocumentShorthandXref", "Inter-document shorthand", "Use the xref macro for references to another document."),
+  rule("macros", "AsciiDocBlockMacroShouldBeInlineMacro", "Inline macro syntax", "Use one colon for an inline macro."),
+  rule("macros", "AsciiDocInlineMacroShouldBeBlockOrPreprocessorMacro", "Block macro syntax", "Use two colons for a block or preprocessor macro."),
+  rule("attributes", "AsciiDocAttributeShouldBeDefined", "Undefined attribute", "Define the attribute before referencing it."),
+  rule("macros", "AsciiDocObsoletePassthrough", "Obsolete passthrough", "Replace double-dollar passthroughs with triple plus signs."),
+  rule("references", "AsciiDocUnresolvedAntoraModule", "Unknown Antora module", "The referenced Antora component or module cannot be found.", "error"),
 ] as const;
 
 type RuleId = typeof INSPECTION_CATALOG[number]["id"];

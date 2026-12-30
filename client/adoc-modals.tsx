@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ScrollView, Shortcut, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import type { Diagnostic, QuickFix } from "../shared/contracts.ts";
 import { parseAsciiDoc } from "../shared/asciidoc-ast.ts";
 import { createSuppressFileQuickFix, createSuppressLineQuickFix } from "../shared/asciidoc-inspections.ts";
@@ -10,24 +10,27 @@ import {
 import { errorMessage, insertText, row, stylesFor, wrap, type Theme } from "./ui-helpers.ts";
 import { useWorkspaceIndex, type AdocDocument, type Menu } from "./use-adoc-document";
 
-export function ToolbarButton({ theme, label, icon, active = false, disabled = false, onPress }: {
+export function ToolbarButton({ theme, label, icon, active = false, disabled = false, onPress, action, compact = false, iconOnly = false }: {
   theme: Theme; label: string; icon?: string; active?: boolean; disabled?: boolean; onPress(): void;
+  action?: string; compact?: boolean; iconOnly?: boolean;
 }) {
   const c = theme.colors;
   const color = active ? c.accentForeground : c.foreground;
   return <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ selected: active, disabled }}
-    onPress={onPress} disabled={disabled} style={({ pressed }) => ({ ...row, borderRadius: 6, paddingHorizontal: 10, paddingVertical: 8,
-      backgroundColor: active ? c.accent : pressed ? c.surface1 : c.surface2, opacity: disabled ? 0.48 : 1 })}>
+    onPress={onPress} disabled={disabled} style={({ pressed }) => ({ ...row, borderRadius: 6, paddingHorizontal: iconOnly ? 8 : 10,
+      paddingVertical: 8, minHeight: compact ? 40 : 36, backgroundColor: active ? c.accent : pressed ? c.surface1 : c.surface2,
+      opacity: disabled ? 0.48 : 1 })}>
     {icon && <Icon name={icon} size={theme.fontSize?.base ?? 14} color={color} />}
-    <Text style={{ color, fontSize: theme.fontSize?.sm ?? 12, fontWeight: "600", flexShrink: 1 }}>{label}</Text>
+    {!(iconOnly && icon) && <Text style={{ color, fontSize: theme.fontSize?.sm ?? 12, fontWeight: "600", flexShrink: 1 }}>{label}</Text>}
+    {action && <Shortcut action={action} />}
   </Pressable>;
 }
 
-export function SegmentControl<T extends string>({ theme, options, value, onChange }: {
-  theme: Theme; options: readonly T[]; value: T; onChange(value: T): void;
+export function SegmentControl<T extends string>({ theme, options, value, onChange, formatLabel }: {
+  theme: Theme; options: readonly T[]; value: T; onChange(value: T): void; formatLabel?: (option: T) => string;
 }) {
   return <View style={row}>{options.map(option => <ToolbarButton key={option} theme={theme} active={option === value}
-    label={option[0].toUpperCase() + option.slice(1)} onPress={() => onChange(option)} />)}</View>;
+    label={formatLabel ? formatLabel(option) : option[0].toUpperCase() + option.slice(1)} onPress={() => onChange(option)} />)}</View>;
 }
 
 export function SeverityBadge({ theme, severity }: { theme: Theme; severity: Diagnostic["severity"] }) {
@@ -74,21 +77,44 @@ const tableOps: Record<TableEditOp, string> = {
   insertColumnRight: "Insert column right", deleteColumn: "Delete column", moveColumnLeft: "Move column left",
   moveColumnRight: "Move column right",
 };
+type ButtonOptions = { icon?: string; action?: string; compact?: boolean; iconOnly?: boolean };
 type Controls = {
   editor: AdocDocument;
+  theme: Theme;
   styles: ReturnType<typeof stylesFor>;
   busy: boolean;
-  button(label: string, handler: () => void | Promise<void>, active?: boolean, disabled?: boolean): React.JSX.Element;
+  button(label: string, handler: () => void | Promise<void>, active?: boolean, disabled?: boolean, options?: ButtonOptions): React.JSX.Element;
   field(name: string, value: string, change: (value: string) => void, multiline?: boolean): React.JSX.Element;
 };
 
-function Link({ editor, button, field }: Controls) {
+function Format({ editor, styles, button }: Controls) {
+  return <>
+    <Text style={styles.title}>Format selection</Text>
+    <View style={wrap}>
+      {button("Bold", () => editor.inline("bold"), false, false, { icon: "Bold", action: "asciidoc.bold" })}
+      {button("Italic", () => editor.inline("italic"), false, false, { icon: "Italic", action: "asciidoc.italic" })}
+      {button("Monospace", () => editor.inline("mono"), false, false, { icon: "Code", action: "asciidoc.mono" })}
+      {button("Highlight", () => editor.inline("highlight"), false, false, { icon: "Highlighter", action: "asciidoc.highlight" })}
+      {button("Strikethrough", () => editor.inline("strikethrough"), false, false, { icon: "Strikethrough", action: "asciidoc.strike" })}
+    </View>
+    <View style={wrap}>
+      {button("Cycle Heading", editor.title, false, false, { icon: "Heading", action: "asciidoc.title" })}
+      {button("Insert Link", () => editor.setMenu("link"), false, false, { icon: "Link", action: "asciidoc.link" })}
+    </View>
+  </>;
+}
+
+function Link({ editor, theme, styles, busy, button, field }: Controls) {
   const { buffer: { source }, selection: { start, end }, apply } = editor;
   const [url, setUrl] = useState("");
   const [label, setLabel] = useState(source.slice(start, end));
+  const submit = () => { if (url.trim()) apply(createLink(source, start, end, url, label)); };
   return <>
-    {field("URL or target", url, setUrl)}{field("Link label", label, setLabel)}
-    {button("Insert link", () => apply(createLink(source, start, end, url, label)), true, !url.trim())}
+    <TextInput accessibilityLabel="URL or target" placeholder="URL or target" placeholderTextColor={theme.colors.foregroundMuted}
+      value={url} autoCorrect={false} autoCapitalize="none" autoFocus returnKeyType="done" onSubmitEditing={submit}
+      onChangeText={setUrl} editable={!busy} style={styles.input} />
+    {field("Link label", label, setLabel)}
+    {button("Insert link", submit, true, !url.trim())}
   </>;
 }
 
@@ -133,7 +159,7 @@ function Refactor(controls: Controls) {
   const [target, setTarget] = useState("");
   return <>
     <SmartEnter {...controls} />
-    {button("Reformat Document", format, true)}
+    {button("Reformat Document", format, true, false, { icon: "AlignLeft", action: "asciidoc.reformat" })}
     {button("Admonition → Block", () => refactor("admonition"))}
     {button("Add Section ID", () => refactor("section"))}
     {button("Macro: Positional → Named", () => refactor("positionalToNamed"))}
@@ -204,7 +230,7 @@ function RunOutput({ editor: { menu, snippet, execute, output }, busy, button, s
 }
 
 const menus = {
-  link: ["Insert link", Link], table: ["Table", Table], refactor: ["Refactor & Format", Refactor],
+  format: ["Format", Format], link: ["Insert link", Link], table: ["Table", Table], refactor: ["Refactor & Format", Refactor],
   insert: ["Insert / Completions", Insert], export: ["Export", Export], run: ["Run code on host", RunOutput],
   output: ["Snippet output", RunOutput],
 } as const;
@@ -219,15 +245,19 @@ export function AuthorMenu({ theme, menu, editor }: { theme: Theme; menu: Menu; 
     <TextInput accessibilityLabel={name} placeholder={name} placeholderTextColor={theme.colors.foregroundMuted} value={value}
       autoCorrect={false} autoCapitalize="none" onChangeText={change} editable={!busy} multiline={multiline}
       style={[styles.input, multiline && { minHeight: 90, maxHeight: 200, textAlignVertical: "top" }]} />;
-  const button: Controls["button"] = (label, handler, active = false, disabled = false) =>
-    <ToolbarButton theme={theme} key={label} label={label} active={active} disabled={busy || disabled} onPress={async () => {
-      setBusy(true);
-      try { await handler(); } catch (error) { toast.error(errorMessage(error)); }
-      finally { setBusy(false); }
-    }} />;
+  const button: Controls["button"] = (label, handler, active = false, disabled = false, options = {}) =>
+    <ToolbarButton theme={theme} key={label} label={label} active={active} disabled={busy || disabled}
+      icon={options.icon} action={options.action} compact={options.compact} iconOnly={options.iconOnly} onPress={async () => {
+        setBusy(true);
+        try { await handler(); } catch (error) { toast.error(errorMessage(error)); }
+        finally { setBusy(false); }
+      }} />;
   return <Modal title={title} open onOpenChange={open => { if (!open && !busy) close(); }}>
     <Modal.Content>
-      <Content editor={editor} styles={styles} busy={busy} field={field} button={button} />
+      <View style={{ ...row, justifyContent: "flex-end" }}>
+        {button("Close", close, false, false, { icon: "X", compact: true })}
+      </View>
+      <Content editor={editor} theme={theme} styles={styles} busy={busy} field={field} button={button} />
       {button("Close", close)}
     </Modal.Content>
   </Modal>;

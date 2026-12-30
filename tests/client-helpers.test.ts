@@ -2,12 +2,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parseAsciiDoc } from "../shared/asciidoc-ast.ts";
 import { getCompletions } from "../shared/asciidoc-editing.ts";
+import { INSPECTION_CATALOG, INSPECTION_CATEGORIES } from "../shared/asciidoc-inspections.ts";
 import { renderAsciiDocHtml } from "../shared/asciidoc-renderer.ts";
+import { PLUGIN_DISPLAY_NAME, PLUGIN_ID, PLUGIN_VERSION_LABEL } from "../shared/contracts.ts";
 import {
-  buildGutterNumbers, conversionTarget, createRequestGate, getCursorLineCol, getOffsetForLine, getWorkspaceIndex,
+  applyInspectionPreset, buildGutterNumbers, conversionTarget, createRequestGate, defaultConvertOutputPath,
+  formatTabCountLabel, formatVersionDiagnostic, getCursorLineCol, getOffsetForLine, getWorkspaceIndex,
   indexWarning, insertText, invalidateWorkspaceIndex, mapPreviewLineToSource, mapSourceLineToPreview, normalizeEditorInput,
-  previewAnalysis, previewContent, previewImageOrigins, restoreFileEol, schedulePreview, smartEnterChange, standaloneHtml,
-  stripPreviewBridge, watchWorkspaceIndex, workspaceIndexKey, type Preview, type PreviewFrame, type WorkspaceIndex,
+  parseCustomAttributeInput, previewAnalysis, previewContent, previewImageOrigins, restoreFileEol, schedulePreview,
+  smartEnterChange, standaloneHtml, stripPreviewBridge, summarizeInspections, watchWorkspaceIndex, workspaceIndexKey,
+  type Preview, type PreviewFrame, type WorkspaceIndex,
 } from "../client/ui-helpers.ts";
 
 test("stripPreviewBridge preserves content and reveals hidden panels without interactive controls", () => {
@@ -234,4 +238,123 @@ test("failed or invalidated scans never poison or evict a fresh index", async ()
   assert.equal(getWorkspaceIndex("root", async () => index), fresh);
   await assert.rejects(getWorkspaceIndex("retry", async () => { throw new Error("failed"); }), /failed/);
   assert.equal(await getWorkspaceIndex("retry", async () => index), index);
+});
+
+test("formatVersionDiagnostic joins plugin identity with optional host and platform metadata", () => {
+  const base = `${PLUGIN_DISPLAY_NAME} ${PLUGIN_VERSION_LABEL} (${PLUGIN_ID})`;
+  assert.equal(base, "Paseo AsciiDoc v0.3.0 (adoc-panel)");
+  assert.equal(formatVersionDiagnostic(), base);
+  assert.equal(formatVersionDiagnostic(undefined, undefined), base);
+  assert.equal(formatVersionDiagnostic("   ", "\t"), base);
+  assert.equal(formatVersionDiagnostic("Host A"), `${base} · Host A`);
+  assert.equal(formatVersionDiagnostic(undefined, "darwin"), `${base} · darwin`);
+  assert.equal(formatVersionDiagnostic(" Host A ", " darwin "), `${base} · Host A · darwin`);
+  assert.equal(formatVersionDiagnostic("Host A", "   "), `${base} · Host A`);
+  assert.equal(formatVersionDiagnostic("", "linux"), `${base} · linux`);
+});
+
+test("summarizeInspections maps every catalog rule to one category and tracks enabled counts", () => {
+  const ids = INSPECTION_CATALOG.map(rule => rule.id);
+  assert.equal(INSPECTION_CATALOG.length, 19);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.deepEqual(INSPECTION_CATEGORIES.map(category => category.id), ["structure", "attributes", "references", "macros"]);
+  assert.equal(new Set(INSPECTION_CATEGORIES.map(category => category.id)).size, INSPECTION_CATEGORIES.length);
+
+  const all = summarizeInspections([]);
+  assert.equal(all.total, 19);
+  assert.equal(all.enabledCount, 19);
+  assert.deepEqual(all.groups.map(group => group.id), INSPECTION_CATEGORIES.map(category => category.id));
+  assert.deepEqual(all.groups.map(group => group.label), INSPECTION_CATEGORIES.map(category => category.label));
+  assert.equal(all.groups.reduce((sum, group) => sum + group.total, 0), 19);
+  const categorizedIds = all.groups.flatMap(group => group.rules.map(rule => rule.id));
+  assert.equal(categorizedIds.length, 19);
+  assert.deepEqual(new Set(categorizedIds), new Set(ids));
+  for (const group of all.groups) {
+    assert.ok(group.total > 0);
+    assert.equal(group.enabledCount, group.total);
+    assert.ok(group.rules.every(rule => rule.category === group.id));
+  }
+
+  const disabled = ["AsciiDocHeadingStyle", "AsciiDocDescriptionExists", "AsciiDocLinkResolve", "AsciiDocObsoletePassthrough"];
+  const reduced = summarizeInspections(disabled);
+  assert.equal(reduced.total, 19);
+  assert.equal(reduced.enabledCount, 15);
+  for (const group of reduced.groups) {
+    const expectedEnabled = group.rules.filter(rule => !disabled.includes(rule.id)).length;
+    assert.equal(group.enabledCount, expectedEnabled);
+    assert.equal(group.enabledCount, group.total - group.rules.filter(rule => disabled.includes(rule.id)).length);
+  }
+  const byId = new Map(reduced.groups.map(group => [group.id, group]));
+  assert.equal(byId.get("structure")!.enabledCount, 3);
+  assert.equal(byId.get("attributes")!.enabledCount, 3);
+  assert.equal(byId.get("references")!.enabledCount, 7);
+  assert.equal(byId.get("macros")!.enabledCount, 2);
+
+  const withUnknown = summarizeInspections(["UnknownRule", "AsciiDocHeadingStyle", "AsciiDocHeadingStyle"]);
+  assert.equal(withUnknown.total, 19);
+  assert.equal(withUnknown.enabledCount, 18);
+});
+
+test("applyInspectionPreset maps all, errors-only, and none to the disabled rule list", () => {
+  const allIds: string[] = INSPECTION_CATALOG.map(rule => rule.id);
+  assert.deepEqual(applyInspectionPreset("all"), []);
+  assert.deepEqual(applyInspectionPreset("none"), allIds);
+  assert.equal(applyInspectionPreset("none").length, 19);
+
+  const errorIds: string[] = INSPECTION_CATALOG.filter(rule => rule.defaultSeverity === "error").map(rule => rule.id);
+  assert.deepEqual(new Set(errorIds), new Set(["AsciiDocLinkResolve", "AsciiDocReferencePattern", "AsciiDocUnresolvedAntoraModule"]));
+  assert.equal(errorIds.length, 3);
+  const errorsDisabled = applyInspectionPreset("errors");
+  assert.equal(errorsDisabled.length, 16);
+  assert.deepEqual(new Set(errorsDisabled), new Set(allIds.filter(id => !errorIds.includes(id))));
+  const enabledAfterErrors = INSPECTION_CATALOG.filter(rule => !errorsDisabled.includes(rule.id));
+  assert.deepEqual(new Set(enabledAfterErrors.map(rule => rule.id)), new Set(errorIds));
+  assert.ok(enabledAfterErrors.every(rule => rule.defaultSeverity === "error"));
+
+  for (const preset of ["all", "errors", "none"] as const) {
+    const disabled = applyInspectionPreset(preset);
+    assert.equal(new Set(disabled).size, disabled.length);
+    assert.ok(disabled.every(id => allIds.includes(id)));
+  }
+});
+
+test("parseCustomAttributeInput accepts valid attributes and rejects malformed or unsafe keys", () => {
+  assert.deepEqual(parseCustomAttributeInput(":key: value"), { key: "key", value: "value" });
+  assert.deepEqual(parseCustomAttributeInput("  :key:   value  "), { key: "key", value: "value" });
+  assert.deepEqual(parseCustomAttributeInput(":flag:"), { key: "flag", value: "" });
+  assert.deepEqual(parseCustomAttributeInput(":flag:   "), { key: "flag", value: "" });
+  assert.deepEqual(parseCustomAttributeInput(":url: https://example.com/a:b"), { key: "url", value: "https://example.com/a:b" });
+  assert.deepEqual(parseCustomAttributeInput(":标题: 值"), { key: "标题", value: "值" });
+  assert.deepEqual(parseCustomAttributeInput(":über_attr-1.x: ok"), { key: "über_attr-1.x", value: "ok" });
+  assert.deepEqual(parseCustomAttributeInput(":1key: n"), { key: "1key", value: "n" });
+
+  for (const invalid of ["", "   ", "key: value", ":key value", "key:value", ":key", ":", "::value", ":bad key: value", ":key!: value"]) {
+    assert.equal(parseCustomAttributeInput(invalid), null, `${JSON.stringify(invalid)} must be rejected`);
+  }
+  for (const key of ["__proto__", "constructor", "prototype"]) {
+    assert.equal(parseCustomAttributeInput(`:${key}: value`), null, `:${key}: must be rejected`);
+    assert.equal(parseCustomAttributeInput(`:${key}:`), null, `:${key}: must be rejected`);
+  }
+});
+
+test("formatTabCountLabel hides zero counts and appends positive counts", () => {
+  assert.equal(formatTabCountLabel("Files", 0), "Files");
+  assert.equal(formatTabCountLabel("Files", -1), "Files");
+  assert.equal(formatTabCountLabel("Files", 1), "Files (1)");
+  assert.equal(formatTabCountLabel("Diagnostics", 12), "Diagnostics (12)");
+  assert.equal(formatTabCountLabel("", 3), " (3)");
+});
+
+test("defaultConvertOutputPath derives paste and Markdown targets with .adoc extension", () => {
+  assert.equal(defaultConvertOutputPath("", true), "pasted.adoc");
+  assert.equal(defaultConvertOutputPath("docs/guide.md", true), "pasted.adoc");
+  assert.equal(defaultConvertOutputPath("", false), "");
+  assert.equal(defaultConvertOutputPath("   ", false), "");
+  assert.equal(defaultConvertOutputPath("docs/guide.md", false), "docs/guide.adoc");
+  assert.equal(defaultConvertOutputPath("docs/guide.markdown", false), "docs/guide.adoc");
+  assert.equal(defaultConvertOutputPath("docs/guide.MD", false), "docs/guide.adoc");
+  assert.equal(defaultConvertOutputPath("docs/guide.Markdown", false), "docs/guide.adoc");
+  assert.equal(defaultConvertOutputPath("  docs/guide.md  ", false), "docs/guide.adoc");
+  assert.equal(defaultConvertOutputPath("docs/guide", false), "docs/guide.adoc");
+  assert.equal(defaultConvertOutputPath("dir.v1/md-notes", false), "dir.v1/md-notes.adoc");
 });

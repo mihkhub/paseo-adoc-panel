@@ -1,4 +1,4 @@
-import type { PluginActionContribution, PluginClientContext, PluginWorkspaceLayout } from "@getpaseo/plugin/client";
+import type { PluginActionContribution, PluginClientContext, PluginFilePanelProps, PluginWorkspaceLayout } from "@getpaseo/plugin/client";
 import { AdocPanel } from "./client/adoc-panel.tsx";
 import { AsciiDocExplorerPanel, explorerParams } from "./client/explorer-panel.tsx";
 import { AsciiDocSettingsScreen } from "./client/settings-screen.tsx";
@@ -28,14 +28,18 @@ function explorer(layout: PluginWorkspaceLayout, convert?: string) {
 }
 
 export default function contribute(client: PluginClientContext) {
+  const FilePanel = (props: PluginFilePanelProps) => <AdocPanel {...props}
+    onOpenSettings={() => client.openSettings(ASCIIDOC_SETTINGS_ID)} />;
+  const ExplorerPanel = (props: Parameters<typeof AsciiDocExplorerPanel>[0]) => <AsciiDocExplorerPanel {...props}
+    onOpenSettings={() => client.openSettings(ASCIIDOC_SETTINGS_ID)} />;
   const removers = [
     client.addFilePanel({
-      id: ASCIIDOC_FILE_PANEL_ID, title: "AsciiDoc", icon: "FileType",
-      files: { extensions: [...ASCIIDOC_FILE_EXTENSIONS], filenames: [...ASCIIDOC_FILENAMES] }, Component: AdocPanel,
+      id: ASCIIDOC_FILE_PANEL_ID, title: "AsciiDoc", icon: "FileType", minWidth: 300,
+      files: { extensions: [...ASCIIDOC_FILE_EXTENSIONS], filenames: [...ASCIIDOC_FILENAMES] }, Component: FilePanel,
     }),
     client.addWorkspacePanel({
       id: ASCIIDOC_EXPLORER_PANEL_ID, title: "AsciiDoc Explorer", icon: "BookOpen", locations: ["workspace", "explorer"],
-      params: explorerParams, Component: AsciiDocExplorerPanel,
+      minWidth: 300, params: explorerParams, Component: ExplorerPanel,
     }),
     client.addSettingsScreen({ id: ASCIIDOC_SETTINGS_ID, title: "AsciiDoc", icon: "Settings", Component: AsciiDocSettingsScreen }),
   ];

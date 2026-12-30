@@ -22,7 +22,7 @@ import {
   type PreviewFrame, type Selection, type Theme, type WorkspaceIndex,
 } from "./ui-helpers.ts";
 
-export type Menu = "link" | "table" | "refactor" | "insert" | "export" | "run" | "output";
+export type Menu = "format" | "link" | "table" | "refactor" | "insert" | "export" | "run" | "output";
 type Intent = "admonition" | "section" | "positionalToNamed" | "namedToPositional";
 type BufferState = {
   base?: string; source: string; eol: "\n" | "\r\n"; conflict: boolean; deleted: boolean; error?: string; saving: boolean;
