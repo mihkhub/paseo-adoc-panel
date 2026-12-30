@@ -31,6 +31,14 @@ test("collapsed cursors target Unicode words and reversed selections unwrap deli
   assert.deepEqual(toggleInlineFormat("", 0, 0, "mono"), { text: "``", selectionStart: 1, selectionEnd: 1 });
 });
 
+test("inline toggles keep surrounding whitespace outside the markers and selection", () => {
+  const result = toggleInlineFormat(" bold ", 0, 6, "bold");
+  assert.deepEqual(result, { text: " *bold* ", selectionStart: 2, selectionEnd: 6 });
+  assert.equal(toggleInlineFormat(" *bold* ", 8, 0, "bold").text, " bold ");
+  assert.equal(toggleInlineFormat("\tword\r\n", 0, 7, "italic").text, "\t_word_\r\n");
+  assert.equal(toggleInlineFormat("  ", 0, 2, "bold").text, "  ");
+});
+
 test("title cycling updates just the current line and moves the caret with it", () => {
   let text = "before\r\nTitle\r\nafter";
   for (const prefix of ["= ", "== ", "=== ", ""]) {
@@ -68,6 +76,24 @@ test("Smart Enter continues nested, numbered and task lists, and terminates empt
   }
   assert.equal(applySmartEnter("* ", 2)?.text, "");
   assert.equal(applySmartEnter("....", 4), null);
+});
+
+test("Smart Enter leaves list and directive text alone in opaque blocks", () => {
+  for (const fence of ["----", "....", "++++", "////", "[source,ts]\r\n--"]) {
+    for (const fragment of ["* item", "[source,ts]", "include::part.adoc", "See xref:page"]) {
+      const prefix = `====\r\n${fence}\r\n${fragment}`;
+      assert.equal(applySmartEnter(prefix + "\r\n" + fence.split("\r\n").at(-1) + "\r\n====", prefix.length), null);
+    }
+  }
+});
+
+test("sentence splitting never turns a trailing fragment into a structural line", () => {
+  for (const tail of ["// path", "* Second.", "- bullet", ". ordered", "= Title", "|cell", ":x: 1", "[source]", "'''", "<<<",
+    "----", "....", "====", "****", "____", "++++", "2. item", "** nested", "NOTE: warning", "include::x[]"]) {
+    const line = `See one. ${tail}`;
+    assert.equal(formatAsciiDocDocument(line), line + "\n");
+  }
+  assert.equal(formatAsciiDocDocument("First. Second. // path"), "First.\nSecond. // path\n");
 });
 
 test("formatter splits sentences but preserves abbreviations, versions, inline code and source bodies", () => {
@@ -160,6 +186,19 @@ test("vertical table edits follow the AST's first-line or declared column count"
   assert.deepEqual(cells(inferred.text), [["H2"], ["B"], ["D"]]);
 });
 
+test("table edits reject cell lines that could close a table or change its parsed dimensions", () => {
+  for (const second of ["|===|B", "|====other|B"]) {
+    const result = editAsciiDocTable(`|===\n${second}\n|C|D\n|===`, 2, second.length, "deleteColumn");
+    assert.equal(result.ok, false);
+    assert.match(result.reason, /delimiter/i);
+  }
+  // Without explicit cols, deleting the first row would infer one column instead of two.
+  const vertical = "|===\n|A|B\n|C\n|D\n|===";
+  const result = editAsciiDocTable(vertical, 2, 1, "deleteRow");
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /structure|dimension/i);
+});
+
 test("unsafe edits refuse spans, nesting, headers, incomplete tables and edge moves", () => {
   const refusals: [string, number, TableEditOp, RegExp][] = [
     ["|===\n2+|wide\n|a |b\n|===", 2, "deleteRow", /span/i],
@@ -194,6 +233,21 @@ test("macro conversion round-trips quoted commas and leaves unrelated options al
   assert.deepEqual(convertMacroAttributes(positional, 1, "positionalToNamed"), { ok: true, text: named });
   assert.deepEqual(convertMacroAttributes(named, 1, "namedToPositional"), { ok: true, text: positional });
   assert.equal(convertMacroAttributes("image:x[alt=a,alt=b]", 1, "namedToPositional").ok, false);
+});
+
+test("completion replacement offsets select only the UTF-16 prefix, including fragments after #", () => {
+  for (const [before, prefix, label, tail] of [
+    ["{", "pro", "product", "}"], ["xref:page.adoc#", "ho", "home", "[]"], ["<<", "ho", "home", ",Label>>"],
+    ["include::", "sub/p", "sub/part.adoc", ""], ["[source, ", "ty", "typescript", "]"], ["", "sou", "source", ""], ["", "xr", "xref:", ""],
+  ]) {
+    const start = `🙂\r\n${before}`;
+    const source = start + prefix + tail;
+    const item = getCompletions(parseAsciiDoc(source), source, source.length - tail.length, {
+      workspaceFiles: ["sub/part.adoc"], workspaceAnchors: ["home"], workspaceAttributes: ["product"],
+    }).find(i => i.label === label);
+    assert.ok(item);
+    assert.deepEqual([item.replaceStart, item.replaceEnd], [start.length, start.length + prefix.length]);
+  }
 });
 
 test("completion is context-sensitive, deduplicates workspace symbols and avoids duplicate closers", () => {

@@ -1,4 +1,4 @@
-import { parseAsciiDoc, resolveAttributes } from "./asciidoc-ast.ts";
+import { parseAsciiDoc, parseMacroAttrList, replayAttributesToLine, resolveAttributes, selectListingDelimiter } from "./asciidoc-ast.ts";
 import type { AsciiDocDocument, BlockNode, SectionNode, TableModel } from "./asciidoc-ast.ts";
 import type { AntoraContext } from "./contracts.ts";
 
@@ -10,6 +10,7 @@ export interface HtmlRenderOptions {
   enableCodeExecution?: boolean;
   antoraContext?: AntoraContext;
   standalone?: boolean;
+  lineMap?: ReadonlyArray<{ renderedLine: number; sourceFile: string; sourceLine: number }>;
 }
 
 const entities: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
@@ -17,9 +18,9 @@ function escape(text: string): string {
   return text.replace(/[&<>"']/g, ch => entities[ch]);
 }
 
-function source(line: number): string {
-  return `data-source-line="${line}"`;
-}
+const MAX_RENDER_CHARS = 512_000;
+const MAX_XREF_LABEL_CHARS = 256;
+const TRUNCATED = "Output truncated.";
 
 // Source URLs cannot select a custom scheme. Only the preview renderer may
 // construct an xref: link, with a validated target for the host resolver.
@@ -95,6 +96,7 @@ const bridge = `<script>
     if (msg?.type !== 'scrollToLine' || !Number.isFinite(msg.line)) return;
     let best, distance = Infinity;
     for (const el of lines) {
+      if (msg.file && el.dataset.sourceFile && el.dataset.sourceFile !== msg.file) continue;
       const delta = Math.abs(Number(el.dataset.sourceLine) - msg.line);
       if (delta < distance) { best = el; distance = delta; if (!delta) break; }
     }
@@ -127,7 +129,7 @@ const bridge = `<script>
     }
     if (el.closest('button,summary,input,select,textarea,label,[role=tablist]')) return;
     const block = el.closest('[data-source-line]');
-    if (block) send({type:'lineClick', line:Number(block.dataset.sourceLine)});
+    if (block) send(block.dataset.sourceFile ? {type:'lineClick', line:Number(block.dataset.sourceLine), file:block.dataset.sourceFile} : {type:'lineClick', line:Number(block.dataset.sourceLine)});
   });
   document.addEventListener('auxclick', event => { if (event.target.closest('a')) event.preventDefault(); });
   send({type:'ready'});
@@ -216,6 +218,9 @@ class Renderer {
   readonly notes: { body: string; line: number }[] = [];
   readonly noteIds = new Map<string, number>();
   private budget: number;
+  private remainingLabels = 64_000;
+  private renderedToc = false;
+  private readonly lineMap = new Map<number, { sourceLine: number; sourceFile: string }>();
   attributes: Record<string, string>;
   private advance: (line: number) => void;
   private readonly sectionTitles = new Map<SectionNode, string>();
@@ -225,9 +230,10 @@ class Renderer {
     this.html = html;
     this.options = options;
     this.budget = doc.source.length + 1_048_576;
-    this.attributes = Object.assign(Object.create(null), doc.attributes);
-    for (const { name } of doc.attributeEntries) delete this.attributes[name];
-    if ("externalAttributes" in doc) Object.assign(this.attributes, doc.externalAttributes);
+    for (const entry of options.lineMap ?? []) this.lineMap.set(entry.renderedLine, entry);
+    // Seed both forward-only cursors with the same external values, even if
+    // a later document entry has replaced or unset them.
+    this.attributes = replayAttributesToLine(doc, 0);
     if (doc.header) {
       this.attributes.doctitle = doc.header.title;
       for (const key of ["author", "email", "revnumber", "revdate", "revremark"] as const) {
@@ -247,6 +253,23 @@ class Renderer {
     this.advance = this.attributeCursor(doc, this.attributes);
     for (const a of doc.anchors) this.refs.set(a.id, a.reftext || a.id);
     for (const s of doc.sections) if (s.id) this.refs.set(s.id, s.reftext || this.sectionTitles.get(s) || s.title);
+  }
+
+  private source(line: number): string {
+    const entry = this.lineMap.get(line);
+    const file = entry?.sourceFile ? ` data-source-file="${escape(entry.sourceFile)}"` : "";
+    return `data-source-line="${entry?.sourceLine ?? line}"${file}`;
+  }
+
+  private xrefLabel(target: string): string {
+    const id = target.replace(/^#/, "");
+    const label = this.refs.get(id);
+    if (!label) return target;
+    if (label.length > MAX_XREF_LABEL_CHARS || label.length > this.remainingLabels) {
+      return id.length < MAX_XREF_LABEL_CHARS ? `#${id}` : "#…";
+    }
+    this.remainingLabels -= label.length;
+    return label;
   }
 
   private attributeCursor(doc: AsciiDocDocument, attributes: Record<string, string>) {
@@ -288,14 +311,21 @@ class Renderer {
     return `<a href="${escape(href)}" data-link-kind="${kind}">${label}</a>`;
   }
 
-  image(target: string, alt: string, line: number, width?: string): string {
+  image(target: string, raw: string, line: number, block?: BlockNode): string {
+    const { positional, named } = parseMacroAttrList(raw);
+    let alt = named.alt ?? positional[0] ?? block?.attributes.alt ?? "";
+    let width = named.width ?? positional[1] ?? block?.attributes.width;
+    if (block) {
+      alt = this.expand(alt);
+      if (width) width = this.expand(width);
+    }
     let url = target.trim();
     const dir = this.attributes.imagesdir;
     if (dir && !/^(?:\/|[\w+.-]+:)/.test(url)) url = dir.replace(/\/$/, "") + "/" + url;
     if (!safeUrl(url, true)) return this.text(alt);
     if (!this.html) return `![${this.text(alt).replace(/\]/g, "\\]")}](${destination(url)})`;
     const size = width && /^\d{1,5}%?$/.test(width) ? ` width="${width}"` : "";
-    return `<img ${source(line)} src="${escape(url)}" alt="${escape(alt)}"${size} loading="lazy">`;
+    return `<img ${this.source(line)} src="${escape(url)}" alt="${escape(alt)}"${size} loading="lazy">`;
   }
 
   inline(value: string, line: number, depth = 0): string {
@@ -304,6 +334,7 @@ class Renderer {
     const nested = (part: string) => this.inline(part, line, depth + 1);
     let result = "", cursor = 0, newline = text.indexOf("\n");
     for (const m of text.matchAll(inlineToken)) {
+      if (result.length > MAX_RENDER_CHARS) return result; // discarded as a whole by blocks()
       while (newline >= 0 && newline < m.index) {
         line++;
         newline = text.indexOf("\n", newline + 1);
@@ -316,8 +347,8 @@ class Renderer {
       else if (anchor || macro === "anchor") result += this.html ? `<span id="${escape(anchor || target)}"></span>` : "";
       else if (angle || macro === "xref") {
         const id = (angle || target).trim();
-        const label = ref || body || this.refs.get(id.replace(/^#/, "")) || id;
-        result += this.link(id, ref || body ? nested(label) : this.text(label), true);
+        const label = ref || body;
+        result += this.link(id, label ? nested(label) : this.text(this.xrefLabel(id)), true);
       } else if (url || macro === "link") {
         let href = url && title === undefined ? url.replace(/[.,;:!?]+$/, "") : url || target;
         if (url && title === undefined && href.endsWith(")") && !href.includes("(")) href = href.slice(0, -1);
@@ -325,8 +356,7 @@ class Renderer {
         result += this.link(href, label ? nested(label.replace(/\\\]/g, "]")) : this.text(href.replace(/^mailto:/, "")));
         if (url) result += this.text(url.slice(href.length));
       } else if (macro === "image") {
-        const [alt, width] = body.split(",");
-        result += this.image(target, alt.replace(/^"|"$/g, ""), line, width);
+        result += this.image(target, body, line);
       } else if (macro === "footnote") {
         let n = target ? this.noteIds.get(target) : undefined;
         if (!n) {
@@ -369,7 +399,7 @@ class Renderer {
     const tools = this.options.standalone ? "" : copy + run;
     const bar = `<div class="toolbar"><span>${diagram ? "Diagram · " : ""}${lang}</span>${tools}</div>`;
     const code = block.kind === "literal" || diagram ? escape(block.content) : highlight(block.content, lang);
-    return `<div class="${diagram ? "diagram" : "listing"}" ${source(line)} data-language="${lang}">${lang || tools ? bar : ""}<pre ${source(line)}><code class="language-${lang}">${code}</code></pre></div>`;
+    return `<div class="${diagram ? "diagram" : "listing"}" ${this.source(line)} data-language="${lang}">${lang || tools ? bar : ""}<pre ${this.source(line)}><code class="language-${lang}">${code}</code></pre></div>`;
   }
 
   table(table: TableModel, offset: number): string {
@@ -384,9 +414,9 @@ class Renderer {
       const cells = row.cells.map((cell, i) => {
         const body = this.inline(cell.text, offset + cell.line);
         if (!this.html) return body.replaceAll("|", "\\|").replaceAll("\n", " ");
-        return `<${tag} ${source(offset + cell.line)} style="text-align:${columns[i].align}">${body}</${tag}>`;
+        return `<${tag} ${this.source(offset + cell.line)} style="text-align:${columns[i].align}">${body}</${tag}>`;
       });
-      return this.html ? `<tr ${source(offset + row.line)}>${cells.join("")}</tr>` : `| ${cells.join(" | ")} |`;
+      return this.html ? `<tr ${this.source(offset + row.line)}>${cells.join("")}</tr>` : `| ${cells.join(" | ")} |`;
     });
     if (!this.html) {
       const aligns = columns.map(c => c.align === "center" ? ":---:" : c.align === "right" ? "---:" : "---");
@@ -396,7 +426,7 @@ class Renderer {
     const widths = columns.map(c => `<col style="width:${+(100 * c.width / total).toFixed(2)}%">`).join("");
     const head = header ? `<thead>${rendered.shift()}</thead>` : "";
     const footer = foot ? `<tfoot>${rendered.pop()}</tfoot>` : "";
-    return `<div class="scroll"><table ${source(offset + table.line)}><colgroup>${widths}</colgroup>${head}<tbody>${rendered.join("")}</tbody>${footer}</table></div>`;
+    return `<div class="scroll"><table ${this.source(offset + table.line)}><colgroup>${widths}</colgroup>${head}<tbody>${rendered.join("")}</tbody>${footer}</table></div>`;
   }
 
   list(block: BlockNode, offset: number): string {
@@ -412,26 +442,27 @@ class Renderer {
         const check = item.checked === undefined ? "" : item.checked ? "[x] " : "[ ] ";
         const prefix = term ? `**${term}**: ` : tag === "ol" ? "1. " : "- ";
         result.push("    ".repeat(next - 1) + prefix + check + body);
-      } else if (tag === "dl") result.push(`<dt ${source(line)}>${term}</dt><dd ${source(line)}>${body}</dd>`);
+      } else if (tag === "dl") result.push(`<dt ${this.source(line)}>${term}</dt><dd ${this.source(line)}>${body}</dd>`);
       else {
         if (level >= next) result.push("</li>", `</${tag}></li>`.repeat(level - next));
-        else result.push(`<${tag} ${source(line)}>`);
+        else result.push(`<${tag} ${this.source(line)}>`);
         const check = item.checked === undefined ? "" : `<input type="checkbox" disabled${item.checked ? " checked" : ""}> `;
-        result.push(`<li ${source(line)}${check ? ' class="task"' : ""}>${check}${body}`);
+        result.push(`<li ${this.source(line)}${check ? ' class="task"' : ""}>${check}${body}`);
       }
       level = next;
     }
     if (!this.html) return result.join("\n");
-    if (tag === "dl") return `<dl ${source(block.line + offset)}>${result.join("")}</dl>`;
+    if (tag === "dl") return `<dl ${this.source(block.line + offset)}>${result.join("")}</dl>`;
     return result.join("") + `</li></${tag}>`.repeat(level);
   }
 
   toc(line: number): string {
-    if (!this.html) return "";
+    if (!this.html || this.renderedToc) return "";
+    this.renderedToc = true;
     const max = Number(this.attributes.toclevels || 3);
     const links = this.doc.sections.filter(s => s.id && s.level <= max).map(s =>
       `<a href="#${escape(s.id!)}" style="padding-left:${Math.max(0, s.level - 1)}em">${escape(this.sectionTitles.get(s) ?? s.title)}</a>`);
-    return links.length ? `<nav id="toc" ${source(line)}><strong>${escape(this.attributes["toc-title"] ?? "Table of Contents")}</strong>${links.join("")}</nav>` : "";
+    return links.length ? `<nav id="toc" ${this.source(line)}><strong>${escape(this.attributes["toc-title"] ?? "Table of Contents")}</strong>${links.join("")}</nav>` : "";
   }
 
   nested(content: string, offset: number, depth: number): string {
@@ -449,7 +480,7 @@ class Renderer {
   blockBody(block: BlockNode, offset: number, depth: number): string {
     const { kind, content, style = "" } = block;
     const line = offset + block.line;
-    const at = source(line);
+    const at = this.source(line);
     const inner = () => block.delimiter ? this.nested(content, line, depth) : this.inline(content, line);
     if (style === "tabs") {
       const items = tabs(block);
@@ -459,7 +490,7 @@ class Renderer {
       const panels = items.map((item, i) => {
         const body = this.nested(item.body, line + item.line - 1, depth);
         if (!this.html) return `**${this.text(item.label)}**\n\n${body}`;
-        return `<div role="tabpanel" data-panel="${i}" ${source(line + item.line)}${interactive && i ? " hidden" : ""}>${interactive ? "" : `<strong>${escape(item.label)}</strong>`}${body}</div>`;
+        return `<div role="tabpanel" data-panel="${i}" ${this.source(line + item.line)}${interactive && i ? " hidden" : ""}>${interactive ? "" : `<strong>${escape(item.label)}</strong>`}${body}</div>`;
       });
       if (!this.html) return panels.join("\n\n");
       return `<div class="tabs" ${at}>${interactive ? `<div role="tablist">${buttons.join("")}</div>` : ""}${panels.join("")}</div>`;
@@ -468,8 +499,8 @@ class Renderer {
     if (kind === "table" && block.table) return this.table(block.table, offset);
     if (block.items) return this.list(block, offset);
     if (kind === "image") {
-      const alt = block.attributes.alt ?? block.positional[0] ?? "";
-      const image = this.image(this.expand(block.target ?? ""), this.expand(alt), line, block.attributes.width ?? block.positional[1]);
+      const raw = content.slice(content.indexOf("[") + 1, content.lastIndexOf("]"));
+      const image = this.image(this.expand(block.target ?? ""), raw, line, block);
       return this.html ? `<figure ${at}>${image}</figure>` : image;
     }
     if (kind === "toc") return this.toc(line);
@@ -504,10 +535,10 @@ class Renderer {
     if (!this.html) return title ? `**${title}**\n\n${body}` : body;
     const id = block.anchorId ? ` id="${escape(block.anchorId)}"` : "";
     if (block.options.includes("collapsible")) {
-      return `<details ${source(line)}${id}${block.options.includes("open") ? " open" : ""}><summary>${title || "Details"}</summary>${body}</details>`;
+      return `<details ${this.source(line)}${id}${block.options.includes("open") ? " open" : ""}><summary>${title || "Details"}</summary>${body}</details>`;
     }
     if (!title && !id && !block.roles.length) return body;
-    return `<div ${source(line)}${id} class="${escape(block.roles.join(" "))}">${title ? `<div class="caption">${title}</div>` : ""}${body}</div>`;
+    return `<div ${this.source(line)}${id} class="${escape(block.roles.join(" "))}">${title ? `<div class="caption">${title}</div>` : ""}${body}</div>`;
   }
 
   heading(section: SectionNode, offset: number): string {
@@ -518,33 +549,45 @@ class Renderer {
     if (!this.html) return `${"#".repeat(level)} ${title}`;
     const id = section.id && escape(section.id);
     const anchor = id ? `<a class="anchor" href="#${id}" aria-label="Permalink">#</a>` : "";
-    return `<h${level} ${source(line)}${id ? ` id="${id}"` : ""}>${title}${anchor}</h${level}>`;
+    return `<h${level} ${this.source(line)}${id ? ` id="${id}"` : ""}>${title}${anchor}</h${level}>`;
   }
 
-  blocks(doc: AsciiDocDocument, offset = 0, depth = 0): string {
+  blocks(doc: AsciiDocDocument, offset = 0, depth = 0, limit = MAX_RENDER_CHARS): string {
     const out: string[] = [];
+    const separator = this.html ? "\n" : "\n\n";
+    const notice = this.html ? `<p>${TRUNCATED}</p>` : TRUNCATED;
+    let remaining = limit - notice.length - separator.length;
+    // Only append complete blocks, never slice HTML, entities or Markdown.
+    function append(value: string) {
+      if (!value || remaining < 0) return;
+      remaining -= value.length + (out.length ? separator.length : 0);
+      out.push(remaining < 0 ? notice : value);
+    }
     const h = doc.header;
     if (h && !Object.hasOwn(this.attributes, "notitle")) {
       const title = this.inline(h.title, h.line + offset);
       if (this.html) {
         const meta = [h.author, h.email, h.revision].filter(Boolean).map(v => escape(v!)).join(" · ");
-        out.push(`<header ${source(h.line + offset)}><h1 ${source(h.line + offset)}>${title}</h1>${meta ? `<div class="meta">${meta}</div>` : ""}</header>`);
-      } else out.push(`# ${title}`);
+        const at = this.source(h.line + offset);
+        append(`<header ${at}><h1 ${at}>${title}</h1>${meta ? `<div class="meta">${meta}</div>` : ""}</header>`);
+      } else append(`# ${title}`);
     }
     if (!depth && Object.hasOwn(this.attributes, "toc") && !doc.blocks.some(b => b.kind === "toc")) {
-      out.push(this.toc(doc.attributeEntries.find(a => a.name === "toc")?.line ?? 1));
+      append(this.toc(doc.attributeEntries.find(a => a.name === "toc")?.line ?? 1));
     }
     let index = 0;
     for (const block of doc.blocks) {
-      while (doc.sections[index]?.line < block.line) out.push(this.heading(doc.sections[index++], offset));
-      out.push(this.block(block, offset, depth));
+      while (remaining >= 0 && doc.sections[index]?.line < block.line) append(this.heading(doc.sections[index++], offset));
+      if (remaining < 0) break;
+      append(this.block(block, offset, depth));
     }
-    while (index < doc.sections.length) out.push(this.heading(doc.sections[index++], offset));
-    if (!depth && this.notes.length) {
-      const notes = this.notes.map(({ body, line }, i) => this.html ? `<li id="fn-${i + 1}" ${source(line)}>${body}</li>` : `[^${i + 1}]: ${body}`);
-      out.push(this.html ? `<section class="footnotes" ${source(this.notes[0].line)}><ol ${source(this.notes[0].line)}>${notes.join("")}</ol></section>` : notes.join("\n"));
+    while (remaining >= 0 && index < doc.sections.length) append(this.heading(doc.sections[index++], offset));
+    if (remaining >= 0 && !depth && this.notes.length) {
+      const notes = this.notes.map(({ body, line }, i) => this.html ? `<li id="fn-${i + 1}" ${this.source(line)}>${body}</li>` : `[^${i + 1}]: ${body}`);
+      const at = this.source(this.notes[0].line);
+      append(this.html ? `<section class="footnotes" ${at}><ol ${at}>${notes.join("")}</ol></section>` : notes.join("\n"));
     }
-    return out.filter(Boolean).join(this.html ? "\n" : "\n\n");
+    return out.join(separator);
   }
 }
 
@@ -554,7 +597,11 @@ export function renderAsciiDocHtml(doc: AsciiDocDocument, options: HtmlRenderOpt
   const path = antora?.isAntora ? [antora.componentTitle || antora.componentName, antora.componentVersion, antora.moduleName].filter(Boolean).join(" / ") : "";
   const title = escape(renderer.expand(doc.header?.title || "AsciiDoc"));
   const lang = escape(renderer.attributes.lang || "en");
-  return `<!DOCTYPE html>\n<html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><style>${styles(options)}</style></head><body><main>${path ? `<div class="crumbs">${escape(path)}</div>` : ""}${renderer.blocks(doc)}</main>${options.standalone ? "" : bridge}</body></html>`;
+  const head = `<!DOCTYPE html>\n<html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><style>${styles(options)}</style></head><body><main>${path ? `<div class="crumbs">${escape(path)}</div>` : ""}`;
+  const tail = `</main>${options.standalone ? "" : bridge}</body></html>`;
+  const limit = options.standalone ? Number.POSITIVE_INFINITY : MAX_RENDER_CHARS - head.length - tail.length;
+  if (!options.standalone && limit < TRUNCATED.length + 8) return `<!DOCTYPE html><html><body><main><p>${TRUNCATED}</p>${tail}`;
+  return head + renderer.blocks(doc, 0, 0, limit) + tail;
 }
 
 export function renderAsciiDocToMarkdown(doc: AsciiDocDocument): string {
@@ -577,7 +624,8 @@ function markdownInline(text: string, fragments: Set<string>, wholeLine = false,
       const title = nested(label);
       if (image) {
         blockImage = raw === line;
-        return `${blockImage ? "image::" : "image:"}${target}[${title}]`;
+        const alt = /[,\]"]|^[\w.-]+\s*=/.test(title) ? `"${title.replaceAll('"', '""')}"` : title;
+        return `${blockImage ? "image::" : "image:"}${target}[${alt}]`;
       }
       if (target.startsWith("#")) {
         fragments.add(target.slice(1));
@@ -625,7 +673,7 @@ function markdownBlocks(lines: string[], warnings: string[], fragments = new Set
       while (++i < lines.length && !close.test(lines[i])) { /* retain raw body */ }
       if (i === lines.length) warnings.push(`Unclosed code fence at line ${start + 1}; inserted closing delimiter.`);
       const body = lines.slice(start + 1, i);
-      const marker = delimiter("-", body);
+      const marker = selectListingDelimiter(body.join("\n"));
       out.push(fence[2] ? `[source,${fence[2]}]` : "[source]", marker);
       for (const value of body) out.push(value);
       out.push(marker);

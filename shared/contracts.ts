@@ -138,6 +138,12 @@ export const AntoraComponentSummarySchema = z.object({
 });
 export type AntoraComponentSummary = z.infer<typeof AntoraComponentSummarySchema>;
 
+export const PreviewLineMapEntrySchema = z.object({
+  renderedLine: z.number().int().min(1),
+  sourceFile: z.string(),
+  sourceLine: z.number().int().min(1),
+});
+
 // Paseo 0.22.4 validates wire names against /^[a-z][a-z0-9._-]*$/.
 const fileContext = { filePath: z.string(), workspacePath: z.string().optional() };
 export const asciidocRenderPreviewRpc = defineRpc({
@@ -159,6 +165,8 @@ export const asciidocRenderPreviewRpc = defineRpc({
     includedFiles: z.array(z.string()),
     configFiles: z.array(z.string()),
     preprocessorWarnings: z.array(z.string()),
+    lineMap: z.array(PreviewLineMapEntrySchema).optional(),
+    hasExpandedIncludes: z.boolean().optional(),
     renderMs: z.number(),
   }),
 });
@@ -178,6 +186,7 @@ export const asciidocIndexWorkspaceRpc = defineRpc({
     playbooks: z.array(z.string()),
     todos: z.array(WorkspaceSymbolSchema),
     indexedAt: z.string(),
+    partialWarnings: z.array(z.string()).optional(),
   }),
 });
 
@@ -190,6 +199,7 @@ export const asciidocExportRpc = defineRpc({
     source: z.string().optional(),
     format: ExportFormatSchema,
     outputPath: z.string().optional(),
+    previewOnly: z.boolean().optional(),
   }),
   output: z.object({
     ok: z.boolean(),

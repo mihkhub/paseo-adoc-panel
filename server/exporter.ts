@@ -12,6 +12,8 @@ interface ExportInput {
   source: string;
   format: ExportFormat;
   outputPath?: string;
+  previewOnly?: boolean;
+  requiredIncludeErrors?: string[];
 }
 
 interface ExportResult {
@@ -42,19 +44,25 @@ async function existing(path: string) {
   });
 }
 
-async function destination(workspace: string, target: string, filePath: string) {
+export async function ensureConfinedOutputParent(workspacePath: string, outputPath: string) {
+  const workspace = resolve(workspacePath);
+  const target = resolve(workspace, outputPath);
   if (!isWithin(workspace, target) || target === workspace) throw new Error("Output path is outside the workspace");
-  const root = await realpath(workspace);
-  let dir = root;
+  let dir = await realpath(workspace);
   // Create one directory at a time, so recursive mkdir never follows an
   // unchecked symlink into another tree, even for a not-yet-existing path.
   for (const part of relative(workspace, dirname(target)).split(sep).filter(Boolean)) {
     dir = join(dir, part);
-    const info = await existing(dir);
-    if (!info) await mkdir(dir);
-    else if (!info.isDirectory()) throw new Error("Output directory cannot be a symlink or file");
+    try { await mkdir(dir); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (!(await lstat(dir)).isDirectory()) throw new Error("Output directory cannot be a symlink or file");
+    }
   }
-  const output = join(dir, basename(target));
+  return join(dir, basename(target));
+}
+
+async function destination(workspace: string, target: string, filePath: string) {
+  const output = await ensureConfinedOutputParent(workspace, target);
   const info = await existing(output);
   if (info && !info.isFile()) throw new Error("Output path cannot be a symlink or directory");
   if (target === filePath || output === await realpath(filePath).catch(() => filePath)) throw new Error("Cannot overwrite the source document");
@@ -81,6 +89,12 @@ export async function exportAsciiDoc(input: ExportInput): Promise<ExportResult> 
   const defaultName = basename(filePath, extname(filePath)) + `.${format}`;
   const target = input.outputPath ? resolve(workspace, input.outputPath) : join(dirname(filePath), defaultName);
   let backendUsed = "paseo-ts-html5";
+  if (input.requiredIncludeErrors?.length) {
+    return { ok: false, format, backendUsed: "none", message: input.requiredIncludeErrors.join("\n") };
+  }
+  if (input.previewOnly) {
+    return { ok: true, format, backendUsed, htmlPreview: standalone(input.html), message: "Standalone HTML preview" };
+  }
   try {
     let outputPath = await destination(workspace, target, filePath);
     if (format === "pdf" && await installed("asciidoctor-pdf")) backendUsed = "asciidoctor-pdf";
