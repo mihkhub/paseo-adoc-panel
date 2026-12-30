@@ -1,4 +1,4 @@
-import { BUILTIN_ATTRIBUTES, generateSectionId, parseAsciiDoc, type AsciiDocDocument } from "./asciidoc-ast.ts";
+import { BUILTIN_ATTRIBUTES, generateSectionId, isLineOpaque, parseAsciiDoc, type AsciiDocDocument } from "./asciidoc-ast.ts";
 
 // Editor offsets are zero-based UTF-16 offsets. Line and column arguments use
 // the AST's one-based coordinates (column zero also denotes the first cell).
@@ -45,7 +45,11 @@ export function toggleInlineFormat(text: string, start: number, end: number, kin
       }
     }
   }
-  const selected = text.slice(start, end);
+  const selection = text.slice(start, end);
+  const selected = selection.trim();
+  if (selection && !selected) return { text, selectionStart: start, selectionEnd: end };
+  start += selection.length - selection.trimStart().length;
+  end = start + selected.length;
   for (const close of [mark + mark, mark]) {
     const open = role + close;
     if (selected.length >= open.length + close.length && selected.startsWith(open) && selected.endsWith(close)) {
@@ -90,15 +94,18 @@ export function applySmartEnter(text: string, cursorOffset: number): TextEditRes
   const nl = eol(text);
   const before = line.slice(0, column);
   const atEnd = !line.slice(column).trim();
-  if (atEnd && /^\[source(?:,[^\[\]]*)?\]?\s*$/.test(before)) {
+  const source = atEnd && /^\[source(?:,[^\[\]]*)?\]?\s*$/.test(before);
+  const macro = atEnd && /(?:^include::|\bxref:)[^\s\[\]]+$/.test(before.trimEnd());
+  const list = listPattern.exec(line);
+  if (!source && !macro && !list) return null;
+  const cursorLine = 1 + (text.slice(0, start).match(/\r\n?|\n/g)?.length ?? 0);
+  if (isLineOpaque(parseAsciiDoc(text), cursorLine)) return null;
+  if (source) {
     const head = before.trimEnd().endsWith("]") ? "" : "]";
     const prefix = head + nl + "----" + nl;
     return replace(text, start + before.trimEnd().length, start + line.length, prefix + nl + "----", prefix.length);
   }
-  if (atEnd && /(?:^include::|\bxref:)[^\s\[\]]+$/.test(before.trimEnd())) {
-    return replace(text, start + before.trimEnd().length, start + line.length, "[]", 1);
-  }
-  const list = listPattern.exec(line);
+  if (macro) return replace(text, start + before.trimEnd().length, start + line.length, "[]", 1);
   if (!list || (list[2].length >= 4 && list[3] === undefined && list[4] === undefined)) return null;
   const [, indent, marker, check, body] = list;
   if (!body?.trim()) return atEnd ? replace(text, start, start + line.length, "") : null;
@@ -119,7 +126,15 @@ function splitSentences(line: string): string {
   // Consume protected tokens before considering sentence endings. A period in
   // a version, decimal or hostname isn't followed by whitespace.
   const tokens = /(?<![\w-])[\w-]+:[^\s\[\]]*\[(?:\\.|[^\\\]])*\]|<<[^<>]*>>|`[^`]*`|\b(?:https?|ftp):\/\/[^\s\[]*[^\s\[.!?]|\b(?:e\.g|i\.e|etc|dr|mrs?|ms|vs|prof|sr|jr|fig|no|st|[a-z](?:\.[a-z])+)\.(?=\s)|([.!?]["'’”\])]*)([ \t]+)(?=\S)/gi;
-  return line.replace(tokens, (all, punctuation) => punctuation ? punctuation + "\n" : all);
+  const structural = /^(?:\/\/|(?:\*+|-|\.+|\d+\.)\s|[=|:\[]|'''|<<<|----|\.\.\.\.|\*\*\*\*|____|\+\+\+\+|--$|[!,]===|(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION):\s|\w+::)/;
+  // Once a split is unsafe, leave the entire fragment alone (including the
+  // period in an ordered list prefix such as ". item" or "2. item").
+  let preserveTail = false;
+  return line.replace(tokens, (all, punctuation, _space, index) => {
+    if (!punctuation || preserveTail) return all;
+    preserveTail = structural.test(line.slice(index + all.length));
+    return preserveTail ? all : punctuation + "\n";
+  });
 }
 
 export function formatAsciiDocDocument(source: string, options: FormatOptions = {}): string {
@@ -451,7 +466,15 @@ export function editAsciiDocTable(source: string, cursorLine: number, cursorCol:
     }
   }
   const body = content.map((cells, i) => (i && gaps[i] ? "\n" : "") + cells.join(perLine[i] ? "\n" : " "));
+  if (body.some(row => /^\|===/m.test(row))) return refuse("A serialized cell would conflict with the table delimiter.");
   const text = [...lines.slice(0, table.line), ...body, ...lines.slice(table.endLine - 1)].join("\n");
+  const parsed = parseAsciiDoc(text);
+  const edited = parsed.tables.find(t => t.line === table.line);
+  if (!edited?.closed || edited.endLine !== table.endLine + parsed.lines.length - lines.length
+    || edited.columnCount !== content[0].length || edited.rows.length !== content.length
+    || edited.rows.some((row, i) => row.cells.length !== content[i].length)) {
+    return refuse("The edit would change the expected table structure.");
+  }
   return { ok: true, text: text.replaceAll("\n", eol(source)), message: tableMessages[op] };
 }
 
@@ -548,10 +571,15 @@ export interface CompletionItem {
   insertText: string;
   kind: "attribute" | "anchor" | "macro" | "language" | "template" | "file";
   detail: string;
+  /** Half-open UTF-16 range in the original (not newline-normalized) source. */
+  replaceStart: number;
+  replaceEnd: number;
 }
 
 function template(label: string, insertText: string, detail: string): CompletionItem {
-  return { label, insertText, detail, kind: "template" };
+  // Static templates describe insertion into an empty buffer. getCompletions
+  // binds each suggestion to the caller's actual source range.
+  return { label, insertText, detail, kind: "template", replaceStart: 0, replaceEnd: 0 };
 }
 
 export const LIVE_TEMPLATES: readonly CompletionItem[] = [
@@ -579,7 +607,8 @@ export function getCompletions(doc: AsciiDocDocument, source: string, cursorOffs
   workspaceAnchors?: string[];
   workspaceAttributes?: string[];
 } = {}): CompletionItem[] {
-  const { line, column } = lineAt(source, cursorOffset);
+  const { line, column, start } = lineAt(source, cursorOffset);
+  const replaceEnd = start + column;
   const before = line.slice(0, column);
   const tail = line.slice(column);
   const items: CompletionItem[] = [];
@@ -590,7 +619,7 @@ export function getCompletions(doc: AsciiDocDocument, source: string, cursorOffs
       if (!label || seen.has(label) || !label.toLowerCase().startsWith(partial)) continue;
       seen.add(label);
       const close = !suffix || tail.startsWith(suffix[0]) || (suffix === ">>" && tail.startsWith(",")) ? "" : suffix;
-      items.push({ label, kind, insertText: label + close, detail });
+      items.push({ label, kind, insertText: label + close, detail, replaceStart: replaceEnd - prefix.length, replaceEnd });
     }
   }
   const attr = /(?<!\\)\{([\p{L}\p{N}_.-]*)$/u.exec(before);
@@ -618,7 +647,9 @@ export function getCompletions(doc: AsciiDocDocument, source: string, cursorOffs
     add(languages, "language", language[1], "]", "Source language");
   } else {
     const prefix = /(?<![\w-])[\w-]+$/.exec(before)?.[0].toLowerCase() ?? "";
-    for (const item of LIVE_TEMPLATES) if (item.label.startsWith(prefix)) items.push(item);
+    for (const item of LIVE_TEMPLATES) if (item.label.startsWith(prefix)) {
+      items.push({ ...item, replaceStart: replaceEnd - prefix.length, replaceEnd });
+    }
     add(macros, "macro", prefix, "", "AsciiDoc macro");
   }
   return items;

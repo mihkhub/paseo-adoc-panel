@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import {
-  detectAntoraContext, discoverAntoraComponents, loadAsciidoctorConfigChain, resolveAntoraTarget,
+  detectAntoraContext, discoverAntoraComponents, loadAsciidoctorConfigChain, mapBounded, resolveAntoraTarget,
 } from "../server/config-antora.ts";
 import { exportAsciiDoc, runCodeSnippet } from "../server/exporter.ts";
 import {
@@ -13,7 +13,7 @@ import {
   handleRenderPreview, handleResolveTarget, handleRunSnippet,
 } from "../server/handlers.ts";
 import { indexWorkspaceAsciiDoc } from "../server/indexer.ts";
-import { preprocessAsciiDoc } from "../server/preprocessor.ts";
+import { evaluatePrefixConditionals, preprocessAsciiDoc } from "../server/preprocessor.ts";
 import { runInspections } from "../shared/asciidoc-inspections.ts";
 import { AsciiDocSettingsSchema, asciidocIndexWorkspaceRpc, asciidocRenderPreviewRpc } from "../shared/contracts.ts";
 
@@ -111,6 +111,8 @@ test("includes select ranges and tags, accumulate level offsets, and distinguish
   assert.deepEqual(result.includedFiles, [part, nested]);
   assert.deepEqual(result.warnings, []);
   const missing = await preprocessAsciiDoc({ ...location, safeMode: "safe", source: "include::missing.adoc[]" });
+  assert.deepEqual(result.requiredIncludeErrors, []);
+  assert.deepEqual(missing.requiredIncludeErrors, missing.warnings);
   assert.match(missing.warnings[0], /not found/i);
   assert.deepEqual(missing.includedFiles, []);
 });
@@ -122,6 +124,7 @@ test("include recursion is detected on the active chain, not for sibling reuse",
   const result = await preprocessAsciiDoc({ ...location, safeMode: "safe", source: "include::a.adoc[]\nafter" });
   assert.deepEqual(result.includedFiles, [a, b]);
   assert.equal(result.warnings.length, 1);
+  assert.deepEqual(result.requiredIncludeErrors, result.warnings);
   assert.match(result.warnings[0], /cycle.*a\.adoc/i);
   assert.equal(result.expandedSource, "A\nB\n// include::a.adoc[]\nafter");
   const limited = await preprocessAsciiDoc({ ...location, safeMode: "safe", source: "include::a.adoc[]", maxDepth: 1 });
@@ -167,6 +170,7 @@ test("safe mode blocks both parent traversal and symlinks to an existing outside
   assert.doesNotMatch(result.expandedSource, /OUTSIDE_MARKER/);
   assert.match(result.expandedSource, /INSIDE_MARKER/);
   assert.equal(result.warnings.length, 2);
+  assert.deepEqual(result.requiredIncludeErrors, result.warnings);
   assert.match(result.warnings[0], /outside workspace/i);
   assert.match(result.warnings[1], /symlink.*outside workspace/i);
 });
@@ -177,6 +181,7 @@ test("secure mode disables even valid local includes", async t => {
   const result = await preprocessAsciiDoc({ ...location, safeMode: "secure", source: "include::local.adoc[]" });
   assert.deepEqual(result.includedFiles, []);
   assert.doesNotMatch(result.expandedSource, /LOCAL_MARKER/);
+  assert.deepEqual(result.requiredIncludeErrors, result.warnings);
   assert.match(result.warnings[0], /disabled in secure mode/i);
 });
 
@@ -430,4 +435,276 @@ test("Markdown handler converts unsaved text and writes a sibling file only on r
   assert.equal(await readFile(output, "utf8"), "== Draft");
   await assert.rejects(handleConvertMarkdown({ filePath, writeFile: true }), { code: "EEXIST" });
   assert.equal(await readFile(filePath, "utf8"), "# Title\n\n**Hello**");
+});
+
+test("BOM on a first-line version preserves its spelling across discovery, context and preview", async t => {
+  const { put, workspacePath, page } = await antora(t);
+  await put("guide/antora.yml", "\uFEFFversion: 1.0 # release\nname: guide");
+  const discovery = await discoverAntoraComponents(workspacePath);
+  assert.equal(discovery.components[0].version, "1.0");
+  const context = await detectAntoraContext(page, workspacePath);
+  const preview = await handleRenderPreview({ filePath: page, workspacePath, source: "{page-component-version}" });
+  assert.deepEqual(preview.antoraContext, context);
+  assert.equal(context.attributes["page-component-version"], "1.0");
+});
+
+test("nested selectors, inactive lines, continuations and failed includes preserve physical source coordinates", async t => {
+  const { location, put, filePath } = await workspace(t);
+  const part = await put("docs/part.adoc", "skip\ninclude::inner.adoc[tag=body]\nlast");
+  const inner = await put("docs/inner.adoc", "skip\n// tag::body[]\ninside\n// end::body[]");
+  const source = [":x: one +", " two", "ifdef::missing[]", "skip", "endif::[]", "include::part.adoc[lines=2..3]",
+    "include::missing.adoc[]", "include::absent.adoc[opts=optional]", "after"].join("\n");
+  const preview = await handleRenderPreview({ ...location, source });
+  assert.equal(preview.hasExpandedIncludes, true);
+  assert.ok(preview.html.includes(`data-source-line="3" data-source-file="${inner}"`));
+  assert.deepEqual(preview.lineMap?.map(m => [m.renderedLine, m.sourceFile, m.sourceLine]), [
+    [1, filePath, 1], [2, filePath, 2], [3, inner, 3], [4, part, 3], [5, filePath, 7], [6, filePath, 9],
+  ]);
+  const plain = await preprocessAsciiDoc({ ...location, source: "plain\n", safeMode: "safe" });
+  assert.equal(plain.hasExpandedIncludes, false);
+  assert.deepEqual(plain.lineMap.map(m => m.sourceLine), [1, 2]);
+});
+
+test("inline honors active ifdef, ifndef and ifeval assignments, rejects inactive directives", async t => {
+  const { location, put } = await workspace(t);
+  const active = await put("docs/current.adoc", "current");
+  await put("docs/legacy.adoc", "legacy");
+  const source = [":n: 2", "ifndef::missing[]", "ifeval::[{n} >= 2]", ":path: current", "endif::[]", "endif::[]",
+    "ifdef::missing[]", ":path: legacy", "include::legacy.adoc[]", "endif::[]", "include::{path}.adoc[]"].join("\n");
+  assert.deepEqual(evaluatePrefixConditionals(source, 8, {}), { active: false, attributes: { n: "2", path: "current" } });
+  const input = { ...location, mode: "inline" as const, source, startLine: 11, endLine: 11 };
+  const result = await handleRefactorInclude(input);
+  assert.equal(result.targetFilePath, active);
+  assert.ok(result.updatedSource.endsWith("\ncurrent"));
+  await assert.rejects(handleRefactorInclude({ ...input, startLine: 9, endLine: 9 }), /inactive/i);
+  await put("docs/attrs.adoc", ":path: current");
+  const withInclude = ":path: legacy\ninclude::attrs.adoc[]\ninclude::{path}.adoc[]";
+  assert.equal((await handleRefactorInclude({ ...input, source: withInclude, startLine: 3, endLine: 3 })).targetFilePath, active);
+  const comment = { ...input, source: "////\ninclude::legacy.adoc[]\n////", startLine: 2, endLine: 2, deleteIncludedFile: true };
+  await assert.rejects(handleRefactorInclude(comment), /no include directive|inactive/i);
+  const newline = await put("docs/lines.adoc", "one\r\ntwo\r\n");
+  const resultWithNewline = await handleRefactorInclude({ ...comment, source: "= Topic\ninclude::lines.adoc[]" });
+  assert.ok(resultWithNewline.updatedSource.endsWith("one\r\ntwo\r\n"));
+  await assert.rejects(stat(newline), { code: "ENOENT" });
+});
+
+test("inline does not restore an unset Antora attribute when resolving the selected directive", async t => {
+  const { put, workspacePath, page } = await antora(t);
+  const path = await put("guide/modules/ROOT/pages/Local.adoc", "keep");
+  const source = ":product!:\ninclude::{product}.adoc[]";
+  const preview = await handleRenderPreview({ filePath: page, workspacePath, source });
+  assert.deepEqual(preview.includedFiles, []);
+  await assert.rejects(handleRefactorInclude({ filePath: page, workspacePath, source, mode: "inline", startLine: 2, endLine: 2,
+    deleteIncludedFile: true }), /not found/i);
+  assert.equal(await readFile(path, "utf8"), "keep");
+});
+
+test("destructive inline rejects selectors and lossy transformations; empty selections are explicit errors", async t => {
+  const { location, put } = await workspace(t);
+  const body = "// tag::part[]\n== Intro\n// end::part[]\nother";
+  const part = await put("docs/part.adoc", body);
+  const input = { ...location, mode: "inline" as const, startLine: 1, endLine: 1, deleteIncludedFile: true };
+  for (const option of ["lines=1", "tags=part", "tag=part", "leveloffset=+1"]) {
+    await assert.rejects(handleRefactorInclude({ ...input, source: `include::part.adoc[${option}]` }), /partial|lossy|delete/i);
+    assert.equal(await readFile(part, "utf8"), body);
+  }
+  for (const option of ["tag=missing", "tags=missing", "lines=99"]) {
+    const source = `include::part.adoc[${option}]`;
+    const result = await preprocessAsciiDoc({ ...location, source, safeMode: "safe" });
+    assert.match(result.warnings[0], /matched no lines|unmatched|zero lines/i);
+    await assert.rejects(handleRefactorInclude({ ...input, source }), /matched no lines|unmatched|zero lines/i);
+    assert.equal(await readFile(part, "utf8"), body);
+  }
+  await put("docs/part.adoc", "ifdef::missing[]\nvaluable\nendif::[]");
+  await assert.rejects(handleRefactorInclude({ ...input, source: "include::part.adoc[]" }), /lossy|delete/i);
+});
+
+test("export refuses incomplete documents before publication and standalone preview never creates a path", async t => {
+  const { location, put, workspacePath } = await workspace(t);
+  const previous = await put("docs/start.html", "previous");
+  const input = { ...location, format: "html" as const, source: "include::missing.adoc[]" };
+  const missing = await handleExport(input);
+  assert.equal(missing.ok, false);
+  assert.match(missing.message, /missing.adoc/);
+  assert.equal(await readFile(previous, "utf8"), "previous");
+  const direct = await exportAsciiDoc({ ...input, html: "incomplete", requiredIncludeErrors: ["blocked"] });
+  assert.equal(direct.ok, false);
+  assert.equal(await readFile(previous, "utf8"), "previous");
+  const preview = await handleExport({ ...input, source: "= Draft\n\ninclude::missing.adoc[opts=optional]", previewOnly: true, outputPath: "new/file.html" });
+  assert.equal(preview.ok, true);
+  assert.equal(preview.outputPath, undefined);
+  assert.match(preview.htmlPreview!, /^<!doctype html>/i);
+  assert.doesNotMatch(preview.htmlPreview!, /<script\b|data-action=/i);
+  await assert.rejects(stat(join(workspacePath, "new")), { code: "ENOENT" });
+  assert.equal((await handleExport({ ...input, source: "include::missing.adoc[opts=optional]" })).ok, true);
+});
+
+test("Antora embeds imagesdir, image$ and confined absolute images but excludes outside paths", async t => {
+  const { put, workspacePath, page } = await antora(t);
+  const logo = await put("guide/modules/ROOT/images/logo.png", "logo");
+  const outside = await put("../secret.png", "private");
+  const source = ["logo.png", "image$logo.png", logo, outside].map(path => `image::${path}[]`).join("\n");
+  const input = { filePath: page, workspacePath, source };
+  const { html } = await handleRenderPreview(input);
+  assert.deepEqual(html.match(/src="data:[^"]+"/g), Array(3).fill('src="data:image/png;base64,bG9nbw=="'));
+  assert.doesNotMatch((await handleRenderPreview({ ...input, settingsOverride: { safeMode: "secure" } })).html, /src="data:/);
+});
+
+test("duplicate oversized and over-budget images are rejected before reading bytes", async t => {
+  const { location, put } = await workspace(t);
+  await put("docs/fill.png", "f".repeat(2 * 1024 * 1024));
+  const large = await put("docs/large.png", "x".repeat(2 * 1024 * 1024 + 1));
+  const over = await put("docs/over.png", "o".repeat(2 * 1024 * 1024));
+  const source = [...Array(5).fill("fill"), "large", "large", "over", "over"].map(name => `image::${name}.png[]`).join("\n");
+  const opened = t.mock.method(fs, "open");
+  syncBuiltinESMExports();
+  try {
+    const { html } = await handleRenderPreview({ ...location, source });
+    assert.equal(html.match(/src="data:/g)?.length, 5);
+    for (const path of [large, over]) assert.equal(opened.mock.calls.filter(c => c.arguments[0] === path).length, 0);
+  } finally { opened.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test("index uses a single configured snapshot for forward aliases, fragment diagnostics and missing xrefs", async t => {
+  const { put, workspacePath, page } = await antora(t);
+  const config = await put(".asciidoctorconfig", ":idprefix: topic_");
+  const early = await put("guide/modules/ROOT/pages/a.adoc", "xref:old.adoc[] xref:absent.adoc[] xref:index.adoc#topic_start_here[]\nxref:index.adoc#bad[]");
+  const scans = t.mock.method(fs, "readdir");
+  const reads = t.mock.method(fs, "readFile");
+  syncBuiltinESMExports();
+  try {
+    const result = await handleIndexWorkspace({ workspacePath, includeDiagnostics: true });
+    assert.ok(result.symbols.some(s => s.filePath === page && s.kind === "anchor" && s.name === "topic_start_here"));
+    assert.equal(scans.mock.calls.filter(c => c.arguments[0] === workspacePath).length, 1);
+    const directories = scans.mock.calls.map(c => c.arguments[0]);
+    assert.equal(new Set(directories).size, directories.length);
+    for (const path of [early, page, config]) assert.equal(reads.mock.calls.filter(c => c.arguments[0] === path).length, 1);
+    const issues = result.diagnostics.filter(d => d.filePath === early);
+    assert.ok(issues.some(d => d.ruleId === "AsciiDocXrefToPageAlias"));
+    assert.deepEqual(issues.filter(d => d.ruleId === "AsciiDocLinkResolve").map(d => d.line), [1, 2]);
+  } finally { reads.mock.restore(); scans.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test("real read failures surface through config, discovery, preview and index, absent optional files do not", async t => {
+  const { put, filePath, workspacePath, location } = await workspace(t);
+  const config = await put(".asciidoctorconfig", ":product: value");
+  const descriptor = await put("antora.yml", "name: guide");
+  const original = fs.readFile;
+  const reads = t.mock.method(fs, "readFile", async (...args: Parameters<typeof original>) => {
+    if ([config, descriptor, filePath].includes(String(args[0]))) throw Object.assign(new Error("disk failure"), { code: "EIO" });
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const chain = await loadAsciidoctorConfigChain(filePath, workspacePath);
+    assert.equal(chain.warnings.length, 1);
+    assert.match(chain.warnings[0], /EIO.*asciidoctorconfig|asciidoctorconfig.*EIO/);
+    const discovery = await discoverAntoraComponents(workspacePath);
+    assert.ok(discovery.warnings.some(w => w.includes("antora.yml") && w.includes("EIO")));
+    const preview = await handleRenderPreview({ ...location, source: "draft" });
+    assert.ok(preview.preprocessorWarnings.some(w => w.includes("EIO")));
+    const exported = await handleExport({ ...location, format: "html", source: "draft" });
+    assert.equal(exported.ok, false);
+    assert.match(exported.message, /EIO/);
+    const index = await handleIndexWorkspace({ workspacePath });
+    assert.ok(index.partialWarnings?.some(w => w.includes(filePath) && w.includes("EIO")));
+  } finally { reads.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test("typing shares discovery and lazy aliases; directory changes, indexing and refactor writes invalidate", async t => {
+  const { workspacePath, page, put } = await antora(t);
+  const input = { filePath: page, workspacePath, source: "xref:old.adoc[]" };
+  const scans = t.mock.method(fs, "readdir");
+  const reads = t.mock.method(fs, "open");
+  syncBuiltinESMExports();
+  const count = () => scans.mock.calls.filter(c => c.arguments[0] === workspacePath).length;
+  try {
+    await Promise.all([handleRenderPreview(input), handleRenderPreview(input)]);
+    await handleRenderPreview({ ...input, source: input.source + " text" });
+    assert.equal(count(), 1);
+    assert.equal(reads.mock.calls.filter(c => c.arguments[0] === page).length, 1);
+    await put("new.adoc", "= New");
+    await fs.utimes(workspacePath, 100, 100);
+    await handleRenderPreview(input);
+    assert.equal(count(), 2);
+    await handleIndexWorkspace({ workspacePath });
+    await handleRenderPreview(input);
+    assert.equal(count(), 4);
+    await handleRefactorInclude({ ...input, startLine: 1, endLine: 1, mode: "extract", targetRelativePath: "extracted.adoc" });
+    await handleRenderPreview(input);
+    assert.equal(count(), 5);
+  } finally { reads.mock.restore(); scans.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test("index and lazy alias file reads overlap without exceeding sixteen workers", async t => {
+  const { put, workspacePath, page } = await antora(t);
+  for (let i = 0; i < 32; i++) await put(`docs/p${i}.adoc`, "text");
+  for (const method of ["readFile", "open"] as const) {
+    const original = fs[method];
+    let active = 0, peak = 0;
+    // Hold the first wave until all workers have arrived, not for a guessed
+    // disk latency. The watchdog lets a broken/serial implementation fail.
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const watchdog = setTimeout(release, 2000);
+    const calls = t.mock.method(fs, method, async (...args: unknown[]) => {
+      if (/p\d+\.adoc$/.test(String(args[0]))) {
+        peak = Math.max(++active, peak);
+        if (active === 16) release();
+        await gate;
+        active--;
+      }
+      return Reflect.apply(original, fs, args);
+    });
+    syncBuiltinESMExports();
+    try {
+      if (method === "readFile") await handleIndexWorkspace({ workspacePath });
+      else await handleRenderPreview({ workspacePath, filePath: page, source: "xref:old.adoc[]" });
+      assert.equal(peak, 16, `${method}: ${peak} simultaneous reads`);
+    } finally { clearTimeout(watchdog); calls.mock.restore(); syncBuiltinESMExports(); }
+  }
+});
+
+test("bounded workers overlap independent reads, respect the limit and retain input order", async () => {
+  let active = 0, peak = 0;
+  const items = Array.from({ length: 35 }, (_, i) => i);
+  const result = await mapBounded(items, undefined, async i => {
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setTimeout(resolve, i % 2));
+    active--;
+    return i * 2;
+  });
+  assert.equal(peak, 16);
+  assert.deepEqual(result, items.map(i => i * 2));
+});
+
+test("reassigned path attributes resolve each include at its source position in preview and index", async t => {
+  const { put, filePath, workspacePath, location } = await workspace(t);
+  await put("docs/a/part.adoc", "Part A");
+  await put("docs/b/part.adoc", "Part B");
+  const source = [
+    ":root: a",
+    "include::{root}/part.adoc[]",
+    ":root: b",
+    "include::{root}/part.adoc[]",
+  ].join("\n");
+  await put("docs/start.adoc", source);
+  const preview = await handleRenderPreview({ ...location, source });
+  assert.match(preview.html, /Part A/);
+  assert.match(preview.html, /Part B/);
+  assert.deepEqual(preview.diagnostics.filter(d => d.ruleId === "AsciiDocLinkResolve"), []);
+  const index = await handleIndexWorkspace({ workspacePath });
+  assert.deepEqual(index.diagnostics.filter(d => d.filePath === filePath && d.ruleId === "AsciiDocLinkResolve"), []);
+});
+
+test("large HTML export writes complete document without silent truncation", async t => {
+  const { location } = await workspace(t);
+  const blocks = Array.from({ length: 600 }, (_, i) => `Block ${i}: ${"z".repeat(900)}`).join("\n\n");
+  const source = `= Big Doc\n\n${blocks}\n\nEND_OF_EXPORT_SENTINEL`;
+  const exported = await handleExport({ ...location, format: "html", source });
+  assert.equal(exported.ok, true);
+  assert.ok(exported.outputPath);
+  const written = await fs.readFile(exported.outputPath, "utf8");
+  assert.doesNotMatch(written, /Output truncated\./);
+  assert.match(written, /END_OF_EXPORT_SENTINEL/);
 });

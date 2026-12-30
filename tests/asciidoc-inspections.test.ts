@@ -61,6 +61,64 @@ for (const { id, defaultSeverity } of INSPECTION_CATALOG) {
   });
 }
 
+test("xref fixes use original UTF-16 slices, never opaque inline placeholders", () => {
+  const cases = [
+    ["<<page.adoc,`label` +++raw+++>>", "xref:page.adoc[`label` +++raw+++]", "AsciiDocInterDocumentShorthandXref"],
+    ["xref:guide/page#`id`[pass:[label]]", "xref:guide/page.adoc#`id`[pass:[label]]", "AsciiDocXrefWithFileExtension"],
+    ["<<See `This`,`label`>>", "<<_see_this,`label`>>", "AsciiDocXrefWithNaturalCrossReference"],
+    ["xref:old.adoc#`id`[`title`]", "xref:new.adoc#`id`[`title`]", "AsciiDocXrefToPageAlias"],
+  ];
+  for (const [bad, good, id] of cases) {
+    const prefix = "== See `This`\n\n🙂 `skip` ";
+    const finding = inspect(prefix + bad, { isAntora: true, pageAliases: { "old.adoc": "new.adoc" } }).find(d => d.ruleId === id);
+    const fix = finding?.quickFixes[0];
+    assert.ok(fix, id);
+    assert.doesNotMatch(fix.replacement, /\uFFFC/);
+    assert.equal(applyQuickFix(prefix + bad, fix), prefix + good);
+  }
+});
+
+test("listing repairs choose an unused delimiter without consuming later prose", () => {
+  const body = "----\n# opaque\n-----  ";
+  for (const [open, close] of [["```js", "```"], ["[source,js]\n--", "--"]]) {
+    const source = `${open}\n${body}\n${close}\n\n# real`;
+    const diagnostics = inspect(source);
+    assert.deepEqual(diagnostics.map(d => d.ruleId), ["AsciiDocListingStyle", "AsciiDocHeadingStyle"]);
+    const edited = applyQuickFix(source, diagnostics[0].quickFixes[0]);
+    assert.equal(edited, `[source,js]\n------\n${body}\n------\n\n# real`);
+    assert.equal(parseAsciiDoc(edited).blocks[0].content, body);
+  }
+});
+
+test("inspections replay definitions, unsets and file references at the line of use", () => {
+  const source = "{x} {ext} {custom}\n:x: 1\n{X}\n:!x:\n{x}\n:root: a\ninclude::{root}/part.adoc[]\n:root: b\ninclude::{root}/part.adoc[]\n:!ext:\n{ext}\n```\n# skip\n```";
+  const doc = parseAsciiDoc(source, { EXT: "old" });
+  const findings = runInspections(doc, source, { customAttributes: { CUSTOM: "yes" }, workspaceFiles: ["a/part.adoc"] });
+  assert.deepEqual(findings.map(d => [d.ruleId, d.line]), [
+    ["AsciiDocAttributeShouldBeDefined", 1], ["AsciiDocAttributeShouldBeDefined", 5], ["AsciiDocLinkResolve", 9],
+    ["AsciiDocAttributeShouldBeDefined", 11], ["AsciiDocListingStyle", 12],
+  ]);
+});
+
+test("whole-file suppression follows YAML or TOML front matter, even for legacy callers", () => {
+  const id = "AsciiDocHeadingStyle";
+  for (const fence of ["---", "+++"]) {
+    const front = `${fence}\r\ntitle: Example\r\n${fence}`;
+    const source = front + "\r\n# Heading";
+    for (const fix of [createSuppressFileQuickFix(id, source), createSuppressFileQuickFix(id)]) {
+      const result = applyQuickFix(source, fix);
+      assert.equal(result, `${front}\r\n// suppress inspection "${id}" for whole file\r\n# Heading`);
+      assert.deepEqual(inspect(result), []);
+    }
+    assert.equal(applyQuickFix(front, createSuppressFileQuickFix(id, front)), `${front}\r\n// suppress inspection "${id}" for whole file\r\n`);
+  }
+});
+
+test("inspections honor nested opaque ranges even with named style metadata", () => {
+  const source = '====\n[style=literal]\n--\n# hidden\n{missing}\n// suppress inspection "AsciiDocHeadingStyle" for whole file\n--\n====\n# real';
+  assert.deepEqual(inspect(source).map(d => [d.ruleId, d.line]), [["AsciiDocHeadingStyle", 9]]);
+});
+
 test("a suppression applies only to the immediately following line and specified rules", () => {
   const source = '// suppress inspection "AsciiDocHeadingStyle", "AsciiDocObsoletePassthrough"\n# $$x$$ {missing}\n# other';
   assert.deepEqual(inspect(source).map(d => [d.ruleId, d.line]), [
@@ -124,4 +182,19 @@ test("workspace context resolves relative paths, config attributes and local anc
   assert.deepEqual(inspect(source, { ...context, workspaceFiles: [] }).map(d => [d.ruleId, d.filePath]),
     [["AsciiDocLinkResolve", "docs/start.adoc"]]);
   assert.deepEqual(inspect("= Page", { isAntora: true }), []);
+});
+
+test("inactive attribute declarations and unsets do not affect inspection state", () => {
+  const source = [
+    ":x: keep",
+    "ifdef::disabled[]",
+    ":!x:",
+    ":y: hidden",
+    "endif::[]",
+    "{x} and {y}",
+  ].join("\n");
+  const issues = inspect(source, { inactiveLines: new Set([3, 4]) });
+  assert.deepEqual(issues.map(d => [d.ruleId, d.line, d.message]), [
+    ["AsciiDocAttributeShouldBeDefined", 6, "Undefined attribute 'y'."],
+  ]);
 });

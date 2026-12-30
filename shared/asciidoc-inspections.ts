@@ -1,6 +1,6 @@
 import {
-  BUILTIN_ATTRIBUTES, parseAntoraResourceId, parseAsciiDoc, resolveAttributes,
-  type AsciiDocDocument,
+  BUILTIN_ATTRIBUTES, getOpaqueLineRanges, parseAntoraResourceId, parseAsciiDoc, replayAttributesToLine,
+  resolveAttributes, selectListingDelimiter, type AsciiDocDocument,
 } from "./asciidoc-ast.ts";
 import type { AntoraContext, Diagnostic, QuickFix } from "./contracts.ts";
 
@@ -65,11 +65,24 @@ export function createSuppressLineQuickFix(ruleId: string, line: number): QuickF
   return edit("Suppress for this line", line, 0, 0, `// suppress inspection "${ruleId}"\n`);
 }
 
-export function createSuppressFileQuickFix(ruleId: string): QuickFix {
-  return edit("Suppress for whole file", 1, 0, 0, `// suppress inspection "${ruleId}" for whole file\n`);
+export function createSuppressFileQuickFix(ruleId: string, source?: string | AsciiDocDocument): QuickFix {
+  const doc = typeof source === "string" ? parseAsciiDoc(source) : source;
+  const after = doc?.frontMatter?.endLine ?? 0;
+  const directive = `// suppress inspection "${ruleId}" for whole file\n`;
+  if (doc && after === doc.lines.length) {
+    const end = doc.lines[after - 1].length;
+    return edit("Suppress for whole file", after, end, end, "\n" + directive);
+  }
+  return edit("Suppress for whole file", after + 1, 0, 0, directive);
 }
 
 export function applyQuickFix(source: string, fix: QuickFix): string {
+  // Callers that construct a suppression before loading the document still
+  // need to preserve its front matter when the edit is finally applied.
+  if (fix.startLine === 1 && fix.endLine === 1 && !fix.startCol && !fix.endCol && /^(?:---|\+\+\+)[\r\n]/.test(source)) {
+    const id = /^\/\/ suppress inspection "([\w.-]+)" for whole file\n$/.exec(fix.replacement)?.[1];
+    if (id) fix = createSuppressFileQuickFix(id, source);
+  }
   const lines = source.split(/\r\n?|\n/);
   const { startLine, startCol, endLine, endCol } = fix;
   if (![startLine, startCol, endLine, endCol].every(Number.isInteger) || startLine < 1 || endLine < startLine
@@ -108,71 +121,38 @@ export function parseSuppressions(source: string): Suppressions {
   return scanStructure(parseAsciiDoc(source)).suppressions;
 }
 
-const delimiter = /^(?:-{4,}|\.{4,}|={4,}|\*{4,}|_{4,}|--|\+{4,}|\/{4,}|[|!,:]={3,})$/;
-const opaque = new Set(["source", "listing", "literal", "pass", "passthrough", "comment"]);
-
-/** Markdown fences and underlined titles are not AST nodes. In particular, a
- * title underline can look like an unclosed listing to the regular parser.
- * Walk boundaries in source order so those constructs cannot hide later lines. */
-function scanStructure(doc: AsciiDocDocument) {
-  const { lines } = doc;
+/** Markdown fences and underlined titles are not AST nodes. Skip verbatim
+ * ranges as units: an underline or Markdown fence can itself consume an AST
+ * opener, in which case its apparent body must not hide later prose. */
+function scanStructure(original: AsciiDocDocument) {
+  const { lines } = original;
   const suppressions: Suppressions = { wholeFile: new Set(), lines: new Map() };
   const ignored = new Set<number>();
   const enclosed = new Set<number>();
   const listings: QuickFix[] = [];
   const headings: QuickFix[] = [];
-  const blocks = new Map(doc.blocks.map(block => [block.line, block]));
-  const stack: string[] = [];
+  const ranges = new Map(getOpaqueLineRanges(original).map(r => [r.startLine, r.endLine]));
   const last = new Map<string, number>();
   for (const [index, raw] of lines.entries()) {
     const text = raw.trimEnd();
-    if (delimiter.test(text)) last.set(text, index + 1);
+    if (/^([=~^+\-])\1{2,}$/.test(text)) last.set(text, index + 1);
   }
-  const front = doc.frontMatter?.endLine ?? 0;
-  for (let n = 1; n <= front; n++) ignored.add(n);
-  for (let line = front + 1; line <= lines.length; line++) {
+  function listing(line: number, end: number, closed: boolean, header: string) {
+    const body = lines.slice(line, end - Number(closed));
+    const marker = selectListingDelimiter(body.join("\n"));
+    const replacement = [header + marker, ...body, marker].join("\n");
+    listings.push(edit("Convert to a source listing", line, 0, lines[end - 1].length, replacement, end));
+  }
+  for (let line = 1; line <= lines.length; line++) {
+    const rangeEnd = ranges.get(line);
+    if (rangeEnd) { line = rangeEnd; continue; }
     const text = lines[line - 1].trimEnd();
-    if (stack.length) enclosed.add(line);
-    if (text === stack.at(-1)) {
-      stack.pop();
-      ignored.add(line);
-      continue;
-    }
     const fence = /^(`{3,})\s*([^\s`]*)/.exec(text);
-    const block = blocks.get(line);
-    const style = block?.style ?? /^\[([\w-]+)[,\]]/.exec(lines[line - 2] ?? "")?.[1];
-    const sourceOpen = text === "--" && style === "source";
-    if (fence || delimiter.test(text)) {
-      if (!fence && !/^[-.+/]{4,}$/.test(text) && !opaque.has(style ?? "")) {
-        stack.push(text);
-        ignored.add(line);
-        continue;
-      }
-      const closing = fence?.[1] ?? text;
+    if (fence) {
       let end = line + 1;
-      while (end <= lines.length && lines[end - 1].trimEnd() !== closing) end++;
-      const closed = end <= lines.length;
-      if (!closed) end = lines.length;
-      if (fence || sourceOpen) {
-        // A wire quick fix is a single contiguous edit: change both delimiters atomically.
-        const language = fence?.[2];
-        const header = fence ? `[source${language ? "," + language : ""}]\n` : "";
-        const body = lines.slice(line, end - Number(closed));
-        const replacement = [header + "----", ...body, "----"].join("\n");
-        listings.push(edit("Convert to a source listing", line, 0, lines[end - 1].length, replacement, end));
-      }
-      for (let n = line; n <= end; n++) ignored.add(n);
+      while (end <= lines.length && lines[end - 1].trimEnd() !== fence[1]) end++;
+      listing(line, Math.min(end, lines.length), end <= lines.length, `[source${fence[2] ? "," + fence[2] : ""}]\n`);
       line = end;
-      continue;
-    }
-    if (text.trimStart().startsWith("//")) {
-      readSuppression(suppressions, text, line);
-      ignored.add(line);
-      continue;
-    }
-    if (block && !block.delimiter && (opaque.has(block.kind) || opaque.has(block.style ?? ""))) {
-      for (let n = line; n <= block.endLine; n++) ignored.add(n);
-      line = block.endLine;
       continue;
     }
     const next = lines[line]?.trimEnd();
@@ -183,7 +163,19 @@ function scanStructure(doc: AsciiDocDocument) {
       ignored.add(++line);
     }
   }
-  return { ignored, enclosed, suppressions, listings, headings };
+  const doc = semanticDocument(original, headings, listings);
+  for (const fix of listings) for (let n = fix.startLine; n <= fix.endLine; n++) ignored.add(n);
+  for (const { kind, startLine, endLine } of getOpaqueLineRanges(doc)) {
+    if (kind === "comment" && startLine === endLine) readSuppression(suppressions, lines[startLine - 1], startLine);
+    if (kind === "source" && lines[startLine - 1].trimEnd() === "--") {
+      listing(startLine, endLine, endLine > startLine && lines[endLine - 1].trimEnd() === "--", "");
+    }
+    for (let n = startLine; n <= endLine; n++) ignored.add(n);
+  }
+  for (const block of doc.blocks) {
+    if (block.delimiter) for (let n = block.line; n <= block.endLine; n++) enclosed.add(n);
+  }
+  return { doc, ignored, enclosed, suppressions, listings, headings };
 }
 
 // Rebuild semantic indexes only if non-AsciiDoc syntax affected the parse.
@@ -196,15 +188,14 @@ function semanticDocument(doc: AsciiDocDocument, headings: QuickFix[], listings:
     lines[fix.endLine - 1] = "";
   }
   for (const fix of listings) lines.fill("", fix.startLine - 1, fix.endLine);
-  const external = { ...doc.attributes };
-  for (const entry of doc.attributeEntries) delete external[entry.name];
-  return parseAsciiDoc(lines.join("\n"), external);
+  return parseAsciiDoc(lines.join("\n"), doc.externalAttributes);
 }
 
 type Report = (id: RuleId, line: number, start: number, end: number, fix?: QuickFix, message?: string) => void;
 
-function inspectIds(text: string, line: number, report: Report): void {
-  function check(id: string, start: number, from: number, to: number) {
+function inspectIds(text: string, original: string, line: number, report: Report): void {
+  function check(mask: string, start: number, from: number, to: number) {
+    const id = original.slice(start, start + mask.length);
     if (!id.trim()) {
       report("AsciiDocAnchorWithoutId", line, from, to);
     } else if (!/^[\p{L}_:][\p{L}\p{M}\p{N}_.:-]*$/u.test(id)) {
@@ -224,7 +215,7 @@ function inspectIds(text: string, line: number, report: Report): void {
   }
 }
 
-function inspectSyntax(text: string, line: number, enclosed: boolean, report: Report): void {
+function inspectSyntax(text: string, original: string, line: number, enclosed: boolean, report: Report): void {
   const heading = /^(#{1,6})(?=\s+\S)/.exec(text);
   if (heading) report("AsciiDocHeadingStyle", line, 0, heading[1].length,
     edit("Convert Markdown heading", line, 0, heading[1].length, "=".repeat(heading[1].length)));
@@ -252,7 +243,7 @@ function inspectSyntax(text: string, line: number, enclosed: boolean, report: Re
     report("AsciiDocBlockMacroShouldBeInlineMacro", line, start, start + 2,
       edit("Use an inline macro", line, start, start + 2, ":"));
   }
-  inspectIds(text, line, report);
+  inspectIds(text, original, line, report);
 }
 
 // Mask opaque spans without changing offsets for subsequent inline checks.
@@ -310,17 +301,17 @@ function referenceChecker(doc: AsciiDocDocument, context: InspectionContext, att
     if (component.version) components.set(`${component.version}@${component.name}`, new Set(component.modules));
   }
 
-  return function check(text: string, line: number) {
+  return function check(text: string, original: string, line: number) {
     if (!text.includes("<<") && !text.includes("[")) return;
     // Consume incomplete macro targets too, rather than retrying their suffixes.
     for (const m of text.matchAll(/(?<!\\)(?:<<([^<>,]+)(?:,([^<>]*))?>>|\b(xref:|include::|image::?)(?!:)([^\[\]<>]+)(\[)?)/g)) {
       const angle = m[1] !== undefined;
       if (!angle && !m[5]) continue;
-      const raw = angle ? m[1] : m[4];
       const kind = angle ? "xref" : m[3].split(":")[0];
       if (kind === "include" && optionalIncludes.has(line)) continue;
       const start = m.index + (angle ? 2 : m[3].length);
-      const end = start + raw.length;
+      const end = start + (angle ? m[1] : m[4]).length;
+      const raw = original.slice(start, end);
       const target = resolveAttributes(raw, attributes);
       if (!target || /^(?:[a-z][\w+.-]*:\/\/|mailto:|data:|\/\/)/i.test(target) || target.includes("{")) continue;
       const hash = target.indexOf("#");
@@ -330,8 +321,9 @@ function referenceChecker(doc: AsciiDocDocument, context: InspectionContext, att
       if (kind === "xref") {
         if (angle && /\.adoc$/i.test(path)) {
           const to = m.index + m[0].length;
+          const label = m[2] === undefined ? "" : original.slice(end + 1, to - 2);
           report("AsciiDocInterDocumentShorthandXref", line, m.index, to,
-            edit("Use an xref macro", line, m.index, to, `xref:${raw}[${m[2] ?? ""}]`));
+            edit("Use an xref macro", line, m.index, to, `xref:${raw}[${label}]`));
         }
         const local = !path || (hash < 0 && !/[/:$]/.test(path) && !/\.(?:adoc|asciidoc|asc|ad)$/i.test(path));
         const id = path || fragment.slice(1);
@@ -394,10 +386,11 @@ function referenceChecker(doc: AsciiDocDocument, context: InspectionContext, att
 }
 
 export function runInspections(doc: AsciiDocDocument, source: string, context: InspectionContext = {}): Diagnostic[] {
-  if (doc.source !== source && doc.source !== source.replace(/\r\n?/g, "\n")) doc = parseAsciiDoc(source);
+  if (doc.source !== source && doc.source !== source.replace(/\r\n?/g, "\n")) doc = parseAsciiDoc(source, doc.externalAttributes);
   const { lines } = doc;
-  const { ignored, enclosed, headings, listings, suppressions } = scanStructure(doc);
-  doc = semanticDocument(doc, headings, listings);
+  const structure = scanStructure(doc);
+  const { ignored, enclosed, headings, listings, suppressions } = structure;
+  doc = structure.doc;
   const disabled = asSet(context.disabledInspections);
   const enabled = asSet(context.enabledInspections);
   const diagnostics: Diagnostic[] = [];
@@ -415,14 +408,16 @@ export function runInspections(doc: AsciiDocDocument, source: string, context: I
 
   const antora = context.isAntora ?? context.antoraContext?.isAntora
     ?? !!(context.antoraPages || context.antoraComponents || context.pageAliases);
-  const attributes: Record<string, string> = Object.create(null);
-  for (const source of [context.configAttributes, context.antoraContext?.attributes, context.antoraAttributes, doc.attributes, context.customAttributes]) {
-    if (source) for (const [name, value] of Object.entries(source)) attributes[name.toLowerCase()] = value;
-  }
+  // Seed replay once, then advance alongside the source instead of replaying
+  // every preceding declaration for every line.
+  const attributes = replayAttributesToLine(doc, 0, {
+    ...context.configAttributes, ...context.antoraContext?.attributes, ...context.antoraAttributes, ...context.customAttributes,
+  });
+  let entryIndex = 0;
   const checkReferences = referenceChecker(doc, context, attributes, antora, ignored, report);
   let description = false;
   for (const entry of doc.attributeEntries) {
-    if (entry.name !== "description" || ignored.has(entry.line)) continue;
+    if (entry.name !== "description" || ignored.has(entry.line) || context.inactiveLines?.has(entry.line)) continue;
     description = !entry.unset;
     if (description && [...entry.value].length > 155) {
       report("AsciiDocDescriptionLength", entry.line, 0, lines[entry.line - 1].length);
@@ -434,11 +429,18 @@ export function runInspections(doc: AsciiDocDocument, source: string, context: I
     report("AsciiDocDescriptionExists", line, 0, lines[line - 1].length);
   }
   for (let line = 1; line <= lines.length; line++) {
+    while (doc.attributeEntries[entryIndex]?.line <= line) {
+      const entry = doc.attributeEntries[entryIndex++];
+      if (context.inactiveLines?.has(entry.line)) continue;
+      if (entry.unset) delete attributes[entry.name];
+      else attributes[entry.name] = entry.value;
+    }
     if (ignored.has(line)) continue;
-    const text = maskInline(lines[line - 1], line, report);
-    inspectSyntax(text, line, enclosed.has(line), report);
+    const original = lines[line - 1];
+    const text = maskInline(original, line, report);
+    inspectSyntax(text, original, line, enclosed.has(line), report);
     if (context.inactiveLines?.has(line)) continue;
-    checkReferences(text, line);
+    checkReferences(text, original, line);
     for (const m of text.matchAll(/(?<!\\)\{([\p{L}\p{N}_][\p{L}\p{N}_.-]*)\}/gu)) {
       const name = m[1].toLowerCase();
       if (!BUILTIN_ATTRIBUTES.has(name) && !Object.hasOwn(attributes, name)) {

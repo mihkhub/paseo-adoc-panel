@@ -1,8 +1,9 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginSettings } from "@getpaseo/plugin/server";
+import { isUtf8 } from "node:buffer";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readFile, realpath, unlink, writeFile } from "node:fs/promises";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { lstat, open, readFile, realpath, unlink, writeFile } from "node:fs/promises";
+import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
 import {
   buildOutline, parseAntoraResourceId, parseAsciiDoc, resolveAttributes, type AsciiDocDocument,
 } from "../shared/asciidoc-ast.ts";
@@ -14,12 +15,12 @@ import {
   type asciidocRefactorIncludeRpc, type asciidocRenderPreviewRpc, type asciidocResolveTargetRpc, type asciidocRunSnippetRpc,
 } from "../shared/contracts.ts";
 import {
-  componentLocation, detectAntoraContext, discoverAntoraComponents, isWithin, loadAsciidoctorConfigChain,
-  playbookAttributes, resolveAntoraTarget, scanWorkspace,
+  buildAntoraContext, discoverAntoraComponents, findAntoraRoot, isWithin, loadAsciidoctorConfigChain,
+  mapBounded, readWarning, resolveAntoraTarget, type AntoraDiscovery,
 } from "./config-antora.ts";
-import { exportAsciiDoc, runCodeSnippet } from "./exporter.ts";
-import { indexWorkspaceAsciiDoc } from "./indexer.ts";
-import { preprocessAsciiDoc, type PreprocessResult } from "./preprocessor.ts";
+import { ensureConfinedOutputParent, exportAsciiDoc, runCodeSnippet } from "./exporter.ts";
+import { indexWorkspaceAsciiDoc, pageAliasNames } from "./indexer.ts";
+import { evaluatePrefixConditionals, preprocessAsciiDoc, type PreprocessResult } from "./preprocessor.ts";
 
 type SettingsHandle = Pick<PluginSettings<typeof AsciiDocSettingsSchema>, "read">;
 type PreviewInput = RpcInput<typeof asciidocRenderPreviewRpc>;
@@ -85,32 +86,43 @@ const imageTypes = new Map(Object.entries({
   ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml",
 }));
 
-async function inlinePreviewImages(html: string, { workspacePath, filePath }: Location) {
+async function inlinePreviewImages(html: string, context: ResourceContext) {
   // The renderer has already applied the imagesdir in effect at each macro.
-  const cache = new Map<string, string>();
+  const resources = { ...context, attributes: {} };
+  const cache = new Map<string, string | undefined>();
   let remaining = 16 * 1024 * 1024;
   let cursor = 0;
   const output: string[] = [];
   for (const match of html.matchAll(/<img\b[^<>]*?\ssrc="([^"]+)"/g)) {
     const src = match[1];
     if (!remaining) break;
-    if (/^(?:\/|[\w+.-]+:)/.test(src)) continue;
+    if (/^(?:\/\/|[\w+.-]+:)/.test(src)) continue;
     let path = src.replaceAll("&quot;", '"').replaceAll("&#39;", "'")
       .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
     try { path = decodeURIComponent(path.split(/[?#]/, 1)[0]); } catch { continue; }
-    if (isAbsolute(path) || /[\0\\:]/.test(path)) continue;
+    if (/[\0\\:]/.test(path)) continue;
     const mime = imageTypes.get(extname(path).toLowerCase());
     if (!mime) continue;
     let uri = cache.get(path);
-    if (!uri) {
-      const local = await localFile(workspacePath, resolve(dirname(filePath), path));
+    if (!cache.has(path)) {
+      cache.set(path, undefined);
+      // imagesdir can prefix an Antora family coordinate in rendered HTML.
+      const target = context.antoraContext.isAntora ? path.replace(/^.*\/(image\$)/, "$1") : path;
+      const local = await resourcePath(resources, "image", target);
       if (!local || imageTypes.get(extname(local).toLowerCase()) !== mime) continue;
-      const bytes = await readPreviewResource(local, Math.min(2 * 1024 * 1024, remaining));
+      const prefix = `data:${mime};base64,`;
+      const limit = Math.min(2 * 1024 * 1024, 3 * Math.floor((remaining - prefix.length) / 4));
+      const info = await lstat(local).catch(error => {
+        const warning = readWarning(local, error);
+        if (warning) context.warnings?.push(warning);
+      });
+      if (!info?.isFile() || info.size > limit) continue;
+      const bytes = await readPreviewResource(local, limit);
       if (!bytes) continue;
-      uri = `data:${mime};base64,${bytes.toString("base64")}`;
+      uri = prefix + bytes.toString("base64");
+      cache.set(path, uri);
     }
-    if (uri.length > remaining) continue;
-    cache.set(path, uri);
+    if (!uri || uri.length > remaining) continue;
     remaining -= uri.length;
     const end = match.index + match[0].length - 1;
     output.push(html.slice(cursor, end - src.length), uri);
@@ -126,57 +138,53 @@ export async function readWorkspaceFile(input: FileContext, signal?: AbortSignal
   return readFile(path, { encoding: "utf8", signal });
 }
 
-// Avoid a recursive scan for ordinary documents. On Antora pages keep the
-// same bounded scan for playbooks, resource lookups and lazy alias resolution.
-async function previewWorkspace(input: PreviewInput) {
-  const { filePath, workspacePath } = paths(input);
-  const antoraContext: AntoraContext = { isAntora: false, attributes: {} };
-  let dir = dirname(filePath);
-  while (!(await lstat(join(dir, "antora.yml")).catch(() => undefined))?.isFile()) {
-    if (dir === dirname(dir) || (input.workspacePath && dir === workspacePath)) {
-      return { antoraContext, components: undefined, defaults: {}, files: [] };
-    }
-    dir = dirname(dir);
-  }
-  const root = input.workspacePath ? workspacePath : dir;
-  const scan = await scanWorkspace(root);
-  const { components, playbooks } = await discoverAntoraComponents(root, scan);
-  const component = components.filter(c => isWithin(c.rootDir, filePath)).sort((a, b) => b.rootDir.length - a.rootDir.length)[0];
-  const defaults = await playbookAttributes(playbooks);
-  if (component) {
-    const { moduleName, family } = componentLocation(filePath, component);
-    const attributes = { ...defaults, ...component.attributes };
-    attributes["page-component-name"] = component.name;
-    attributes["page-component-version"] = component.version;
-    if (component.title) attributes["page-component-title"] = component.title;
-    if (moduleName) {
-      attributes["page-module"] = moduleName;
-      for (const name of ["partials", "examples", "images", "attachments"]) {
-        const path = join(component.rootDir, "modules", moduleName, name);
-        if ((await lstat(path).catch(() => undefined))?.isDirectory()) attributes[`${name}dir`] = path;
-      }
-    }
-    Object.assign(antoraContext, { isAntora: true, attributes, rootDir: component.rootDir, componentName: component.name,
-      componentVersion: component.version, componentTitle: component.title, moduleName, family, playbookPath: playbooks[0] });
-  }
-  return { components, antoraContext, defaults, files: scan.files.filter(path => isWithin(workspacePath, path)) };
+interface PreviewWorkspace {
+  root: string;
+  mtime: number;
+  expires: number;
+  discovery: Promise<AntoraDiscovery>;
+  aliases?: Promise<Record<string, string>>;
 }
 
-type PreviewWorkspace = Awaited<ReturnType<typeof previewWorkspace>>;
+// Share in-flight work as well as results. The short TTL bounds staleness for
+// edits inside nested directories that don't touch the workspace's mtime.
+const workspaces = new Map<string, PreviewWorkspace>();
 
-async function documentContext(input: FileContext, settings: AsciiDocSettings, workspace?: PreviewWorkspace) {
+async function previewWorkspace(workspacePath: string, root: string, warnings: string[]) {
+  const info = await lstat(workspacePath).catch(error => {
+    const warning = readWarning(workspacePath, error);
+    if (warning) warnings.push(warning);
+  });
+  if (!info) return;
+  const mtime = info.mtimeMs;
+  const now = performance.now();
+  const cached = workspaces.get(workspacePath);
+  if (cached && cached.root === root && cached.mtime === mtime && cached.expires > now) return cached;
+  const entry: PreviewWorkspace = { root, mtime, expires: now + 3000, discovery: discoverAntoraComponents(root) };
+  workspaces.delete(workspacePath);
+  if (workspaces.size >= 8) workspaces.delete(workspaces.keys().next().value!);
+  workspaces.set(workspacePath, entry);
+  return entry;
+}
+
+async function documentContext(input: FileContext, settings: AsciiDocSettings, cache = false) {
   const location = paths(input);
-  const [config, antoraContext] = await Promise.all([
+  const warnings: string[] = [];
+  const [config, root] = await Promise.all([
     loadAsciidoctorConfigChain(location.filePath, input.workspacePath),
-    workspace?.antoraContext ?? detectAntoraContext(location.filePath, input.workspacePath),
+    findAntoraRoot(location.filePath, input.workspacePath ? location.workspacePath : undefined, warnings),
   ]);
+  const workspace = root && cache ? await previewWorkspace(location.workspacePath, root, warnings) : undefined;
+  const discovery = root ? await (workspace?.discovery ?? discoverAntoraComponents(root)) : undefined;
+  const antoraContext = await buildAntoraContext(location.filePath, root, discovery ?? null);
+  warnings.push(...config.warnings, ...(discovery?.warnings ?? []));
   const attributes = { ...antoraContext.attributes, ...config.attributes, ...settings.customAttributes };
   return { ...location, configFiles: config.configFiles, antoraContext, attributes, safeMode: settings.safeMode,
-    antoraComponents: workspace?.components };
+    antoraComponents: discovery?.components, warnings, workspace, discovery };
 }
 
-async function prepare(input: FileContext & { source: string }, settings: AsciiDocSettings, workspace?: PreviewWorkspace) {
-  const context = await documentContext(input, settings, workspace);
+async function prepare(input: FileContext & { source: string }, settings: AsciiDocSettings, cache = false) {
+  const context = await documentContext(input, settings, cache);
   const expanded = await preprocessAsciiDoc({ ...context, source: input.source });
   context.antoraComponents = expanded.antoraComponents;
   const rendered = parseAsciiDoc(expanded.expandedSource, context.attributes);
@@ -185,28 +193,30 @@ async function prepare(input: FileContext & { source: string }, settings: AsciiD
   return { context, expanded, rendered };
 }
 
-// Only build the page-alias index on an Antora miss. Share that lookup across
-// all diagnostics in one request, without retaining stale workspace state.
-async function previewAliases(workspace: PreviewWorkspace) {
+// Read alias declarations lazily, only on the first unresolved Antora xref.
+async function previewAliases(workspacePath: string, discovery: AntoraDiscovery) {
+  const files = discovery.files.filter(path => /\.(?:adoc|asciidoc|asc|ad)$/i.test(path) && isWithin(workspacePath, path));
+  const names = await mapBounded(files, 16, async path => {
+    const local = await localFile(workspacePath, path);
+    const source = local && (await readPreviewResource(local, 4 * 1024 * 1024))?.toString("utf8");
+    if (!source || !/:page-aliases:/i.test(source)) return [];
+    const context = await buildAntoraContext(path, workspacePath, discovery);
+    return pageAliasNames(parseAsciiDoc(source, context.attributes).attributes);
+  });
   const aliases: Record<string, string> = Object.create(null);
-  for (const path of workspace.files) {
-    if (!/\.(?:adoc|asciidoc|asc|ad)$/i.test(path)) continue;
-    const source = (await readPreviewResource(path, 4 * 1024 * 1024))?.toString("utf8");
-    if (!source || !/:page-aliases:/i.test(source)) continue;
-    const component = workspace.components?.find(c => isWithin(c.rootDir, path));
-    const { attributes } = parseAsciiDoc(source, { ...workspace.defaults, ...component?.attributes });
-    for (const alias of resolveAttributes(attributes["page-aliases"] ?? "", attributes).split(",")) {
-      if (alias.trim()) aliases[alias.trim()] = path;
-    }
-  }
+  names.forEach((list, i) => { for (const alias of list) aliases[alias] = files[i]; });
   return aliases;
 }
 
-function aliasLookup(workspacePath: string, workspace?: PreviewWorkspace) {
-  let aliases: Promise<Record<string, string>> | undefined;
+function aliasLookup(context: ResourceContext) {
+  const cache: Pick<PreviewWorkspace, "aliases"> = context.workspace ?? {};
   return async (name: string) => {
-    aliases ??= workspace ? previewAliases(workspace) : indexWorkspaceAsciiDoc(workspacePath).then(index => index.pageAliases);
-    const pages = await aliases;
+    let pages = context.pageAliases;
+    if (!pages && context.discovery) {
+      cache.aliases ??= previewAliases(context.workspacePath, context.discovery);
+      pages = await cache.aliases;
+    }
+    if (!pages) return;
     if (Object.hasOwn(pages, name)) return pages[name];
     if (!extname(name) && Object.hasOwn(pages, `${name}.adoc`)) return pages[`${name}.adoc`];
   };
@@ -216,6 +226,11 @@ type ResourceContext = Location & {
   attributes: Record<string, string>;
   antoraContext: AntoraContext;
   antoraComponents?: AntoraComponentSummary[];
+  workspace?: PreviewWorkspace;
+  discovery?: AntoraDiscovery;
+  pageAliases?: Record<string, string>;
+  fileAnchors?: Map<string, Set<string>>;
+  warnings?: string[];
 };
 
 async function resourcePath(context: ResourceContext, kind: TargetInput["kind"], target: string) {
@@ -227,7 +242,9 @@ async function resourcePath(context: ResourceContext, kind: TargetInput["kind"],
   for (const candidate of candidates) {
     if (!coordinate) {
       const base = kind === "image" ? attributes.imagesdir ?? "" : "";
-      const local = await localFile(workspacePath, resolve(dirname(filePath), base, candidate));
+      const path = resolve(dirname(filePath), base, candidate);
+      if (context.fileAnchors?.has(path)) return path;
+      const local = await localFile(workspacePath, path);
       if (local) return local;
     }
     if (coordinate || (antoraContext.isAntora && resource)) {
@@ -243,46 +260,77 @@ async function resourcePath(context: ResourceContext, kind: TargetInput["kind"],
 const inspectionIds = INSPECTION_CATALOG.map(rule => rule.id);
 
 async function inspect(doc: AsciiDocDocument, context: ResourceContext, settings: AsciiDocSettings,
-  lookup: ReturnType<typeof aliasLookup>, preview?: { rendered: AsciiDocDocument; expanded: PreprocessResult }, allRules = false) {
+  preview?: { rendered: AsciiDocDocument; expanded: PreprocessResult }, allRules = false) {
+  const lookup = aliasLookup(context);
   if (!settings.enableInspections && !allRules) return [];
   const { filePath, workspacePath, antoraContext } = context;
-  const attributes = preview?.expanded.attributes ?? { ...context.attributes, ...doc.attributes };
   const inactiveLines = new Set(preview?.expanded.inactiveLines);
-  const references = new Map<string, TargetInput["kind"]>();
+  const includedAttributes: Record<string, string> = {};
+  if (preview?.expanded.hasExpandedIncludes) {
+    const map = preview.expanded.lineMap;
+    for (const entry of preview.rendered.attributeEntries) {
+      const origin = map[entry.line - 1];
+      if (origin && origin.sourceFile !== filePath) {
+        if (entry.unset) delete includedAttributes[entry.name];
+        else includedAttributes[entry.name] = entry.value;
+      }
+    }
+  }
+  const externalAttributes = { ...context.attributes, ...includedAttributes };
+  const attrsAt = (line: number): Record<string, string> => {
+    const state = { ...externalAttributes };
+    for (const entry of doc.attributeEntries) {
+      if (entry.line > line) break;
+      if (inactiveLines.has(entry.line)) continue;
+      if (entry.unset) delete state[entry.name];
+      else state[entry.name] = entry.value;
+    }
+    return state;
+  };
+  const references = new Map<string, { resolved: string; kind: TargetInput["kind"]; attrs: Record<string, string> }>();
+  const addRef = (raw: string, kind: TargetInput["kind"], line: number) => {
+    const attrs = attrsAt(line);
+    const resolved = resolveAttributes(raw, attrs);
+    const key = `${kind}\0${resolved}`;
+    if (!references.has(key)) references.set(key, { resolved, kind, attrs });
+  };
   for (const macro of doc.macros) {
     if (inactiveLines.has(macro.line)) continue;
-    if (macro.name === "image" || macro.name === "include") references.set(macro.target, macro.name);
+    if (macro.name === "image" || macro.name === "include") addRef(macro.target, macro.name, macro.line);
   }
   const knownAnchors = new Set((preview?.rendered ?? doc).anchors.map(anchor => anchor.id));
   for (const xref of doc.xrefs) {
-    if (!inactiveLines.has(xref.line) && !xref.target.startsWith("#") && !knownAnchors.has(xref.target)) references.set(xref.target, "xref");
+    if (!inactiveLines.has(xref.line) && !xref.target.startsWith("#") && !knownAnchors.has(xref.target)) {
+      addRef(xref.target, "xref", xref.line);
+    }
   }
   const files = new Set<string>();
   const fileAnchors = new Map<string, Set<string>>([[filePath, knownAnchors]]);
   const aliases = new Map<string, string>();
-  const resources = { ...context, attributes };
+  const resources = { ...context, attributes: externalAttributes };
   // Check only actual references: the document index deliberately excludes
   // images, source snippets and other non-AsciiDoc resources.
-  for (const [raw, kind] of references) {
-    const [target, fragment] = resolveAttributes(raw, attributes).split("#", 2);
-    const checkFragment = preview && kind === "xref" && fragment && !fileAnchors.has(target);
+  for (const { resolved, kind, attrs } of references.values()) {
+    const [target, fragment] = resolved.split("#", 2);
+    const checkFragment = (preview || context.fileAnchors) && kind === "xref" && fragment && !fileAnchors.has(target);
     if (!target || (!checkFragment && files.has(target)) || /^(?:\w+:\/\/|mailto:|data:|\/\/)/i.test(target)) continue;
     if (kind === "xref" && !antoraContext.isAntora && !/[/:$.]/.test(target)) continue;
-    const path = await resourcePath(resources, kind, target);
+    const path = await resourcePath({ ...resources, attributes: attrs }, kind, target);
     if (path) {
       files.add(target);
       if (!checkFragment || !/\.(?:adoc|asciidoc|asc|ad)$/i.test(path)) continue;
-      let ids = fileAnchors.get(path);
-      if (!ids) {
+      let ids = context.fileAnchors?.get(path) ?? fileAnchors.get(path);
+      if (!ids && !context.fileAnchors) {
         const bytes = await readPreviewResource(path, 4 * 1024 * 1024);
         if (!bytes) continue;
         const config = await loadAsciidoctorConfigChain(path, workspacePath);
-        const component = resources.antoraComponents?.find(c => isWithin(c.rootDir, path));
-        const other = parseAsciiDoc(bytes.toString("utf8"), { ...component?.attributes, ...config.attributes, ...settings.customAttributes });
+        context.warnings?.push(...config.warnings);
+        const component = await buildAntoraContext(path, workspacePath, context.discovery);
+        const other = parseAsciiDoc(bytes.toString("utf8"), { ...component.attributes, ...config.attributes, ...settings.customAttributes });
         ids = new Set(other.anchors.map(anchor => anchor.id));
         fileAnchors.set(path, ids);
       }
-      fileAnchors.set(target, ids);
+      if (ids) fileAnchors.set(target, ids);
     } else if (antoraContext.isAntora && kind === "xref") {
       const canonical = await lookup(target);
       if (canonical) aliases.set(target, relative(dirname(filePath), canonical).split(sep).join("/"));
@@ -291,9 +339,8 @@ async function inspect(doc: AsciiDocDocument, context: ResourceContext, settings
   const inspectionContext = {
     filePath, antoraContext, antoraComponents: resources.antoraComponents, pageAliases: aliases,
     knownAnchors, workspaceFiles: files, fileAnchors, inactiveLines,
-    externalAttributes: attributes, configAttributes: context.attributes,
-    // The shared inspector applies customAttributes after the unexpanded AST.
-    customAttributes: preview ? attributes : settings.customAttributes,
+    externalAttributes, configAttributes: context.attributes,
+    customAttributes: preview ? externalAttributes : settings.customAttributes,
     disabledInspections: allRules ? [] : settings.disabledInspections,
     enabledInspections: inspectionIds,
   };
@@ -303,21 +350,22 @@ async function inspect(doc: AsciiDocDocument, context: ResourceContext, settings
 export async function handleRenderPreview(input: PreviewInput, handle?: SettingsHandle): Promise<RpcOutput<typeof asciidocRenderPreviewRpc>> {
   const start = performance.now();
   const settings = await settingsFor(handle, input.settingsOverride);
-  const workspace = await previewWorkspace(input);
-  const { context, expanded, rendered } = await prepare(input, settings, workspace);
+  const { context, expanded, rendered } = await prepare(input, settings, true);
   // Quick fixes and outline navigation must address the original buffer, not
   // lines inserted by includes or removed by conditional preprocessing.
   const original = rendered.source === input.source ? rendered : parseAsciiDoc(input.source, context.attributes);
-  const diagnostics = await inspect(original, context, settings, aliasLookup(context.workspacePath, workspace), { rendered, expanded });
+  const diagnostics = await inspect(original, context, settings, { rendered, expanded });
   const html = renderAsciiDocHtml(rendered, {
     themeMode: input.themeMode, themeColors: input.themeColors, previewTheme: settings.previewTheme,
     zoomPercent: settings.zoomPercent, enableCodeExecution: settings.enableCodeExecution, antoraContext: context.antoraContext,
+    lineMap: expanded.lineMap,
   });
   return {
     html: settings.safeMode === "secure" ? html : await inlinePreviewImages(html, context),
     markdown: renderAsciiDocToMarkdown(rendered), outline: buildOutline(original), diagnostics,
     attributes: rendered.attributes, antoraContext: context.antoraContext, includedFiles: expanded.includedFiles,
-    configFiles: context.configFiles, preprocessorWarnings: expanded.warnings, renderMs: performance.now() - start,
+    configFiles: context.configFiles, preprocessorWarnings: [...context.warnings, ...expanded.warnings],
+    lineMap: expanded.lineMap, hasExpandedIncludes: expanded.hasExpandedIncludes, renderMs: performance.now() - start,
   };
 }
 
@@ -326,21 +374,18 @@ export async function analyzeAgentFile(input: FileContext, inspections: boolean,
   const context = await documentContext(input, settings);
   const doc = parseAsciiDoc(source, context.attributes);
   if (!inspections) return { outline: buildOutline(doc), attributes: doc.attributes, antoraContext: context.antoraContext };
-  const diagnostics = await inspect(doc, context, settings, aliasLookup(context.workspacePath), undefined, true);
+  const diagnostics = await inspect(doc, context, settings, undefined, true);
   return { diagnostics };
 }
 
 export async function handleIndexWorkspace(input: RpcInput<typeof asciidocIndexWorkspaceRpc>, handle?: SettingsHandle): Promise<RpcOutput<typeof asciidocIndexWorkspaceRpc>> {
   const settings = await settingsFor(handle);
-  const lookup = aliasLookup(input.workspacePath);
+  workspaces.delete(resolve(input.workspacePath));
   const { pageAliases, ...result } = await indexWorkspaceAsciiDoc(input.workspacePath, {
     query: input.query, includeDiagnostics: settings.enableInspections && input.includeDiagnostics !== false,
     disabledInspections: settings.disabledInspections, customAttributes: settings.customAttributes,
-    async runDiagnosticsFn(doc, source, context) {
-      const config = await loadAsciidoctorConfigChain(context.filePath, context.workspacePath);
-      const attributes = { ...context.antoraContext.attributes, ...config.attributes, ...settings.customAttributes };
-      if (config.configFiles.length) doc = parseAsciiDoc(source, attributes);
-      return inspect(doc, { ...context, attributes }, settings, lookup);
+    runDiagnosticsFn(doc, _source, context) {
+      return inspect(doc, { ...context, attributes: doc.externalAttributes }, settings);
     },
   });
   return result;
@@ -350,23 +395,18 @@ export async function handleExport(input: RpcInput<typeof asciidocExportRpc>, ha
   const settings = await settingsFor(handle);
   const source = input.source ?? await readWorkspaceFile(input);
   const { context, expanded, rendered } = await prepare({ ...input, source }, settings);
+  if (context.warnings.length) return { ok: false, format: input.format, backendUsed: "none", message: context.warnings.join("\n") };
   const html = renderAsciiDocHtml(rendered, { standalone: true, antoraContext: context.antoraContext });
-  return exportAsciiDoc({ ...input, filePath: context.filePath, workspacePath: context.workspacePath, source: expanded.expandedSource, html });
+  return exportAsciiDoc({ ...input, filePath: context.filePath, workspacePath: context.workspacePath,
+    source: expanded.expandedSource, html, requiredIncludeErrors: expanded.requiredIncludeErrors });
 }
 
 // Never recurse through an unchecked directory symlink, follow a destination
 // symlink or truncate an existing document (including a hard link).
 async function createFile(workspace: string, target: string, content: string) {
-  if (!isWithin(workspace, target) || target === workspace) throw new Error("Output path is outside the workspace");
-  let dir = await realpath(workspace);
-  for (const part of relative(workspace, dirname(target)).split(sep).filter(Boolean)) {
-    dir = join(dir, part);
-    try { await mkdir(dir); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (!(await lstat(dir)).isDirectory()) throw new Error("Output directory cannot be a symlink or file");
-    }
-  }
-  await writeFile(join(dir, basename(target)), content, { flag: "wx" });
+  const output = await ensureConfinedOutputParent(workspace, target);
+  await writeFile(output, content, { flag: "wx" });
+  workspaces.delete(workspace);
 }
 
 export async function handleConvertMarkdown(input: RpcInput<typeof asciidocConvertMarkdownRpc>): Promise<RpcOutput<typeof asciidocConvertMarkdownRpc>> {
@@ -409,21 +449,27 @@ export async function handleRefactorInclude(input: RpcInput<typeof asciidocRefac
     return { updatedSource: lines.join(""), targetFilePath, message: `Extracted ${name}` };
   }
   const context = await documentContext(input, await settingsFor(handle));
-  const prefix = parseAsciiDoc(lines.slice(0, startLine).join(""), context.attributes);
-  const directive = prefix.includes.find(entry => entry.line === startLine);
+  if (context.warnings.length) throw new Error(context.warnings[0]);
+  const before = lines.slice(0, index).join("");
+  const line = lines[index].replace(/[\r\n]+$/, "");
+  const directive = parseAsciiDoc(before + line).includes.find(entry => entry.line === startLine);
   if (!directive) throw new Error(`No include directive on line ${startLine}`);
-  // Reuse the same lines/tags/leveloffset and cycle handling as preview. A
-  // destructive refactor is always workspace-bound, even on an unsafe host.
+  // Never relax confinement for destructive operations. Earlier includes can
+  // themselves assign attributes, so expand that prefix when necessary.
+  const safeMode = context.safeMode === "unsafe" ? "safe" : context.safeMode;
+  const prior = before.includes("include::") ? await preprocessAsciiDoc({ ...context, safeMode, source: before }) : undefined;
+  if (prior?.requiredIncludeErrors.length) throw new Error(prior.requiredIncludeErrors[0]);
+  const prefix = prior ?? evaluatePrefixConditionals(before, index, context.attributes);
+  if (!prefix.active) throw new Error(`Include on line ${startLine} is inactive`);
   const expanded = await preprocessAsciiDoc({
-    ...context, safeMode: context.safeMode === "unsafe" ? "safe" : context.safeMode,
-    attributes: prefix.attributes, source: prefix.lines[index],
+    ...context, safeMode, attributes: prefix.attributes, source: line,
+    // The prefix already applied (and may have unset) the intrinsic attributes.
+    antoraContext: { ...context.antoraContext, attributes: {} },
   });
   const targetFilePath = expanded.includedFiles[0];
   if (expanded.warnings.length || !targetFilePath) throw new Error(expanded.warnings[0] ?? "Include could not be expanded");
   const end = terminator(lines[index]);
   const eol = end || source.match(/\r\n?|\n/)?.[0] || "\n";
-  lines[index] = expanded.expandedSource.replaceAll("\n", eol) + end;
-  const updatedSource = lines.join("");
   if (input.deleteIncludedFile === true) {
     const root = await realpath(workspacePath);
     const target = resolveAttributes(directive.target.trim(), prefix.attributes);
@@ -431,7 +477,21 @@ export async function handleRefactorInclude(input: RpcInput<typeof asciidocRefac
     if (!isWithin(root, targetFilePath) || expected !== targetFilePath || !(await lstat(targetFilePath)).isFile()) {
       throw new Error("Cannot delete an indirect include or a file outside the workspace");
     }
+    if (["lines", "tag", "tags"].some(key => Object.hasOwn(directive.attributes, key))) {
+      throw new Error("Cannot delete a partially selected include");
+    }
+    const bytes = await readPreviewResource(targetFilePath, 16 * 1024 * 1024);
+    const original = bytes && isUtf8(bytes) ? bytes.toString("utf8") : undefined;
+    if (original === undefined || original.replace(/\r\n?/g, "\n").replace(/\n$/, "") !== expanded.expandedSource) {
+      throw new Error("Cannot delete a changed or lossy include");
+    }
+    // Preserve the complete physical source, including mixed or final EOLs.
+    lines[index] = original + (terminator(original) ? "" : end);
+  } else lines[index] = expanded.expandedSource.replaceAll("\n", eol) + end;
+  const updatedSource = lines.join("");
+  if (input.deleteIncludedFile === true) {
     await unlink(targetFilePath);
+    workspaces.delete(workspacePath);
   }
   return { updatedSource, targetFilePath, message: `Inlined ${directive.target}` };
 }
@@ -470,7 +530,8 @@ export async function handleResolveTarget(input: TargetInput, handle?: SettingsH
   if (local && path) anchorId = path;
   let targetPath = local ? current : await resourcePath({ ...context, attributes }, input.kind, path);
   if (!targetPath && context.antoraContext.isAntora && input.kind === "xref" && path) {
-    targetPath = await aliasLookup(workspacePath)(path);
+    const alias = await aliasLookup(context)(path);
+    if (alias) targetPath = await localFile(workspacePath, alias);
   }
   if (!targetPath) return { resolved: false, reason: `Target not found in workspace: ${target}` };
   if (!anchorId) return { resolved: true, targetPath, line: 1 };

@@ -1,11 +1,15 @@
-import { createElement as h } from "react";
-import { Pressable, Text, View } from "react-native";
-import { Icon } from "@getpaseo/plugin/client/ui";
 import type { PluginHostProps, PluginWorkspaceLayout } from "@getpaseo/plugin/client";
-import { applySmartEnter } from "../shared/asciidoc-editing.ts";
-import type { Diagnostic, SafeMode } from "../shared/contracts.ts";
+import type { z } from "zod";
+import { buildOutline, getBreadcrumbsFromOutline, parseAsciiDoc, type AsciiDocDocument } from "../shared/asciidoc-ast.ts";
+import { applySmartEnter, type CompletionItem, type TextEditResult } from "../shared/asciidoc-editing.ts";
+import { INSPECTION_CATALOG, runInspections } from "../shared/asciidoc-inspections.ts";
+import { renderAsciiDocHtml, renderAsciiDocToMarkdown, type HtmlRenderOptions } from "../shared/asciidoc-renderer.ts";
+import type { asciidocIndexWorkspaceRpc, asciidocRenderPreviewRpc, AsciiDocSettings, SafeMode } from "../shared/contracts.ts";
 
 export type Theme = PluginHostProps["theme"];
+export type Selection = { start: number; end: number };
+export type WorkspaceIndex = z.output<typeof asciidocIndexWorkspaceRpc.output>;
+export type Preview = z.output<typeof asciidocRenderPreviewRpc.output>;
 export const row = { flexDirection: "row", alignItems: "center", gap: 6 } as const;
 export const wrap = { ...row, flexWrap: "wrap" } as const;
 export const pane = { flex: 1, minWidth: 0, minHeight: 0 } as const;
@@ -37,37 +41,6 @@ export function extractThemeColors({ colors: c }: Theme) {
   };
 }
 
-export function ToolbarButton({ theme, label, icon, active = false, disabled = false, onPress }: {
-  theme: Theme; label: string; icon?: string; active?: boolean; disabled?: boolean; onPress(): void;
-}) {
-  const c = theme.colors;
-  const color = active ? c.accentForeground : c.foreground;
-  return h(Pressable, {
-    accessibilityRole: "button", accessibilityLabel: label, accessibilityState: { selected: active, disabled },
-    onPress, disabled,
-    style: ({ pressed }) => ({ ...row, borderRadius: 6, paddingHorizontal: 10, paddingVertical: 8,
-      backgroundColor: active ? c.accent : pressed ? c.surface1 : c.surface2, opacity: disabled ? 0.48 : 1 }),
-  }, icon ? h(Icon, { name: icon, size: theme.fontSize?.base ?? 14, color }) : null,
-  h(Text, { style: { color, fontSize: theme.fontSize?.sm ?? 12, fontWeight: "600", flexShrink: 1 } }, label));
-}
-
-export function SegmentControl<T extends string>({ theme, options, value, onChange }: {
-  theme: Theme; options: readonly T[]; value: T; onChange(value: T): void;
-}) {
-  return h(View, { style: row }, options.map(option => h(ToolbarButton, {
-    key: option, theme, active: option === value, label: option[0].toUpperCase() + option.slice(1), onPress: () => onChange(option),
-  })));
-}
-
-export function SeverityBadge({ theme, severity }: { theme: Theme; severity: Diagnostic["severity"] }) {
-  const error = severity === "error", info = severity === "info";
-  const c = theme.colors;
-  const color = error ? c.statusDanger : info ? c.accent : c.statusWarning;
-  const size = theme.fontSize?.sm ?? 12;
-  return h(View, { style: row }, h(Icon, { name: error ? "CircleAlert" : info ? "Info" : "TriangleAlert", size, color }),
-    h(Text, { style: { color, fontSize: size, fontWeight: "600" } }, severity.replace("_", " ")));
-}
-
 // Only process markup produced by our renderer. Keep expanded includes and embedded images.
 export function stripPreviewBridge(html: string) {
   return html.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, "")
@@ -86,17 +59,51 @@ export function previewImageOrigins(html: string, safeMode: SafeMode) {
   return [...origins];
 }
 
-export function smartEnterChange(source: string, next: string, { start, end }: { start: number; end: number }) {
+export function smartEnterChange(source: string, next: string, { start, end }: Selection) {
   if (start !== end || next.length !== source.length + 1 || next[start] !== "\n" ||
     (start !== source.length && source[start] !== "\n") ||
     !next.startsWith(source.slice(0, start)) || !next.endsWith(source.slice(start))) return null;
-  // A complete source header or a bare delimiter should still accept an ordinary newline.
   const line = source.slice(source.lastIndexOf("\n", start - 1) + 1, start);
   if (/^\[source.*\]\s*$|^\s*(?:\*+|-|\.+|\d+\.)$/.test(line)) return null;
   return applySmartEnter(source, start);
 }
 
-// TextInput selection offsets count UTF-16 units; AST lines and table columns start at one.
+// TextInput selection offsets count UTF-16 units. Collapse both ends independently.
+export function normalizeEditorInput(raw: string, { start, end }: Selection): TextEditResult {
+  let selectionStart = Math.min(raw.length, Math.max(0, start));
+  let selectionEnd = Math.min(raw.length, Math.max(0, end));
+  if (!raw.includes("\r")) return { text: raw, selectionStart, selectionEnd };
+  const text = raw.replace(/\r\n?/g, (newline, i) => {
+    if (newline.length === 2) {
+      if (i + 1 < start) selectionStart--;
+      if (i + 1 < end) selectionEnd--;
+    }
+    return "\n";
+  });
+  return { text, selectionStart, selectionEnd };
+}
+
+export function restoreFileEol(text: string, eol: "\r\n" | "\n") {
+  return text.replace(/\r\n?|\n/g, eol);
+}
+
+export function insertText(source: string, selection: Selection, value: string, item?: CompletionItem): TextEditResult {
+  const { start, end } = selection;
+  const from = item && start === end ? item.replaceStart : start;
+  const to = item && start === end ? item.replaceEnd : end;
+  const offset = from + value.length;
+  return { text: source.slice(0, from) + value + source.slice(to), selectionStart: offset, selectionEnd: offset };
+}
+
+// Retain one gutter, not one potentially large string for every intermediate line count.
+let gutter = { count: 0, labels: "" };
+export function buildGutterNumbers(lineCount: number) {
+  if (lineCount !== gutter.count) {
+    gutter = { count: lineCount, labels: Array.from({ length: lineCount }, (_, i) => i + 1).join("\n") };
+  }
+  return gutter.labels;
+}
+
 export function getCursorLineCol(text: string, offset: number) {
   const end = Math.max(0, Math.min(text.length, Math.trunc(offset) || 0));
   let line = 1, start = 0;
@@ -114,6 +121,135 @@ export function getOffsetForLine(text: string, line: number) {
   return breaks.lastIndex;
 }
 
+type LineMapping = Pick<Preview, "lineMap" | "hasExpandedIncludes">;
+export function mapPreviewLineToSource(renderedLine: number, filePath: string, remote?: LineMapping) {
+  const map = remote?.lineMap;
+  const entry = map?.[renderedLine - 1];
+  if (entry?.renderedLine === renderedLine) return entry;
+  if (map?.length || remote?.hasExpandedIncludes) return map?.find(item => item.renderedLine === renderedLine);
+  return { renderedLine, sourceFile: filePath, sourceLine: renderedLine };
+}
+
+// Conditionals can shift lines even with no expanded includes. Never scroll to a
+// different file's line just because its source line number happens to match.
+export function mapSourceLineToPreview(line: number, filePath: string, remote?: LineMapping) {
+  if (!remote?.lineMap?.length) return remote?.hasExpandedIncludes ? undefined : line;
+  return remote.lineMap.find(item => item.sourceFile === filePath && item.sourceLine === line)?.renderedLine;
+}
+
+export type ConversionOverride = { revision: number; requested?: string; path?: string };
+
+export function conversionTarget(requested: string | undefined, revision: number, override?: ConversionOverride) {
+  return override?.revision === revision && override.requested === requested ? override.path : requested;
+}
+
+export function createRequestGate() {
+  let revision = 0;
+  return {
+    begin() {
+      const request = ++revision;
+      return () => request === revision;
+    },
+    invalidate() { ++revision; },
+  };
+}
+
+export type PreviewFrame = { doc: AsciiDocDocument; remote?: Preview; error?: string };
+
+// A pending local analysis is useful for diagnostics, but should never replace the
+// displayed (preprocessed) frame. Only a completed request publishes a new frame.
+export function schedulePreview(source: string, attributes: Record<string, string>, analyze: (doc: AsciiDocDocument) => void,
+  render: () => Promise<Preview>, publish: (frame: PreviewFrame) => void) {
+  let active = true;
+  let remoteTimer: ReturnType<typeof setTimeout> | undefined;
+  const localTimer = setTimeout(() => {
+    const doc = parseAsciiDoc(source, attributes);
+    analyze(doc);
+    remoteTimer = setTimeout(async () => {
+      let frame: PreviewFrame;
+      try { frame = { doc, remote: await render() }; }
+      catch (reason) { frame = { doc, error: errorMessage(reason) }; }
+      if (active) publish(frame);
+    }, 130);
+  }, 150);
+  return () => {
+    active = false;
+    clearTimeout(localTimer);
+    if (remoteTimer !== undefined) clearTimeout(remoteTimer);
+  };
+}
+
+// Capture the outline and issue count once per analysis, independently of cursor movement.
+export function previewAnalysis(doc: AsciiDocDocument, remote: Preview | undefined, filePath: string,
+  settings: Pick<AsciiDocSettings, "enableInspections" | "customAttributes" | "disabledInspections">) {
+  const outline = remote?.outline ?? buildOutline(doc);
+  const diagnostics = !settings.enableInspections ? [] : remote?.diagnostics ?? runInspections(doc, doc.source, {
+    filePath, customAttributes: settings.customAttributes, disabledInspections: settings.disabledInspections,
+    enabledInspections: INSPECTION_CATALOG.map(rule => rule.id),
+  });
+  const warnings = remote?.preprocessorWarnings;
+  let issues = warnings?.length ?? 0;
+  for (const issue of diagnostics) if (issue.severity !== "info") issues++;
+  return { outline, diagnostics, warnings, issues, breadcrumbs: (line: number) => getBreadcrumbsFromOutline(outline, line) };
+}
+
+export function previewContent(remote: Pick<Preview, "html" | "markdown"> | undefined, doc: AsciiDocDocument,
+  html: boolean, options: HtmlRenderOptions) {
+  return html ? remote?.html ?? renderAsciiDocHtml(doc, options) : remote?.markdown ?? renderAsciiDocToMarkdown(doc);
+}
+
+type Snapshot = { source: string; filePath: string; workspacePath?: string };
+export async function standaloneHtml(snapshot: Snapshot, attributes: Record<string, string>,
+  exportRpc: (input: Snapshot & { format: "html"; previewOnly: true }) => Promise<{ ok: boolean; htmlPreview?: string; message?: string }>) {
+  let result: { ok: boolean; htmlPreview?: string; message?: string } | undefined;
+  try {
+    result = await exportRpc({ ...snapshot, format: "html", previewOnly: true });
+  } catch {
+    result = undefined;
+  }
+  if (result) {
+    if (!result.ok || result.htmlPreview === undefined) {
+      throw new Error(result.message || "HTML export failed.");
+    }
+    return result.htmlPreview;
+  }
+  return renderAsciiDocHtml(parseAsciiDoc(snapshot.source, attributes), { standalone: true });
+}
+
+// Identical absolute paths on different Paseo hosts must never share results.
+export function workspaceIndexKey(hostId: string, directory?: string) {
+  return directory ? JSON.stringify([hostId, directory]) : undefined;
+}
+
+// Both panels request the same complete index, including while a scan is in flight.
+const indexes = new Map<string, { expires: number; result: Promise<WorkspaceIndex> }>();
+const listeners = new Set<(key: string) => void>();
+export function getWorkspaceIndex(key: string, load: () => Promise<WorkspaceIndex>) {
+  const cached = indexes.get(key);
+  if (cached && cached.expires > Date.now()) return cached.result;
+  const result = load();
+  indexes.delete(key);
+  if (indexes.size >= 4) indexes.delete(indexes.keys().next().value!);
+  indexes.set(key, { expires: Date.now() + 60_000, result });
+  result.catch(() => { if (indexes.get(key)?.result === result) indexes.delete(key); });
+  return result;
+}
+
+export function indexWarning(index?: WorkspaceIndex) {
+  return index?.partialWarnings?.length ? `Partial index · ${index.partialWarnings.join(" · ")}` : undefined;
+}
+
+export function invalidateWorkspaceIndex(key?: string) {
+  if (!key) return;
+  indexes.delete(key);
+  for (const notify of listeners) notify(key);
+}
+
+export function watchWorkspaceIndex(notify: (key: string) => void) {
+  listeners.add(notify);
+  return () => { listeners.delete(notify); };
+}
+
 export function openFile(layout: PluginWorkspaceLayout, path: string, lineStart?: number) {
   layout.open({ panelId: "paseo/file", params: lineStart ? { path, lineStart } : { path } });
 }
@@ -121,9 +257,3 @@ export function openFile(layout: PluginWorkspaceLayout, path: string, lineStart?
 export function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
-
-// Paseo validates both registrations and handler lookups as lowercase dotted IDs.
-export const toggleActions = {
-  "asciidoc.toggleOutline": "asciidoc.toggle-outline",
-  "asciidoc.toggleDiagnostics": "asciidoc.toggle-diagnostics",
-} as const;

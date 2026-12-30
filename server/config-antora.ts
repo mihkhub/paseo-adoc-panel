@@ -3,6 +3,33 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { parseAntoraResourceId, parseAsciiDoc, resolveAttributes } from "../shared/asciidoc-ast.ts";
 import type { AntoraComponentSummary, AntoraContext } from "../shared/contracts.ts";
 
+export async function mapBounded<T, R>(items: readonly T[], limit = 16, fn: (item: T, index: number) => Promise<R> | R): Promise<R[]> {
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError("Expected a positive concurrency limit");
+  const results = new Array<R>(items.length);
+  let next = 0;
+  async function worker() {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index], index);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(items.length, limit) }, worker));
+  return results;
+}
+
+export function readWarning(path: string, error: unknown) {
+  const code = (error as NodeJS.ErrnoException).code;
+  if (code === "ENOENT" || code === "ENOTDIR") return;
+  return `${path}: ${code ?? "read failed"}: ${error instanceof Error ? error.message : String(error)}`;
+}
+
+async function optional<T>(path: string, warnings: string[], read: () => Promise<T>) {
+  try { return await read(); } catch (error) {
+    const warning = readWarning(path, error);
+    if (warning) warnings.push(warning);
+  }
+}
+
 export function isWithin(root: string, path: string): boolean {
   const rel = relative(root, path);
   return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`);
@@ -21,26 +48,33 @@ function* ancestors(filePath: string, workspacePath?: string) {
 
 // Config files are read implicitly, even in secure mode. Never follow a
 // symlink to a config, or walk a directory symlink out of the workspace.
-async function configSource(path: string, root?: string) {
-  if (root) {
-    const dir = await realpath(dirname(path)).catch(() => undefined);
-    if (!dir || !isWithin(root, dir)) return;
-  }
-  const info = await lstat(path).catch(() => undefined);
-  if (!info?.isFile() || info.size > 2 * 1024 * 1024) return;
-  return readFile(path, "utf8").catch(() => undefined);
+export type ConfigSources = Map<string, Promise<string | undefined>>;
+
+export function configSource(path: string, warnings: string[], root?: string, sources?: ConfigSources) {
+  const cached = sources?.get(path);
+  if (cached) return cached;
+  const source = optional(path, warnings, async () => {
+    if (root && !isWithin(root, await realpath(dirname(path)))) return;
+    const info = await lstat(path);
+    if (!info.isFile()) return;
+    if (info.size > 2 * 1024 * 1024) throw new Error("Configuration exceeds 2 MiB");
+    return readFile(path, "utf8");
+  });
+  sources?.set(path, source);
+  return source;
 }
 
-export async function loadAsciidoctorConfigChain(filePath: string, workspacePath?: string) {
-  const root = workspacePath ? await realpath(workspacePath) : undefined;
+export async function loadAsciidoctorConfigChain(filePath: string, workspacePath?: string, sources?: ConfigSources) {
+  const warnings: string[] = [];
+  const root = workspacePath ? await optional(workspacePath, warnings, () => realpath(workspacePath)) : undefined;
   const configFiles: string[] = [];
   const snippets: string[] = [];
   const attributes: Record<string, string> = Object.create(null);
   for (const dir of [...ancestors(filePath, workspacePath)].reverse()) {
     for (const name of [".asciidoctorconfig", ".asciidoctorconfig.adoc"]) {
       const path = join(dir, name);
-      if (path === resolve(filePath)) continue;
-      const source = await configSource(path, root);
+      if (path === resolve(filePath) || workspacePath && !root) continue;
+      const source = await configSource(path, warnings, root, sources);
       if (source === undefined) continue;
       configFiles.push(path);
       snippets.push(`:asciidoctorconfigdir: ${dir}\n${source.trimEnd()}\n`);
@@ -51,7 +85,7 @@ export async function loadAsciidoctorConfigChain(filePath: string, workspacePath
       }
     }
   }
-  return { configFiles, prependedSource: snippets.join("\n"), attributes: { ...attributes } };
+  return { configFiles, prependedSource: snippets.join("\n"), attributes: { ...attributes }, warnings };
 }
 
 type YamlMap = Record<string, unknown>;
@@ -141,7 +175,9 @@ export function parseMinimalYaml(content: string): YamlMap {
       }
       const next = lines[++pos];
       const nested = next && (next.indent > indent || !list && next.indent === indent && /^-(?:\s|$)/.test(next.text));
-      const parsed = value ? scalar(value) : nested && depth < 32 ? block(next.indent, depth + 1) : null;
+      // Antora versions are identifiers, not numbers (1.0 and 1 differ).
+      const parsed = value ? key === "version" && /^[+-]?\d/.test(value) ? value : scalar(value)
+        : nested && depth < 32 ? block(next.indent, depth + 1) : null;
       if (list) items.push(parsed);
       else if (key !== "__proto__") map[key] = parsed;
     }
@@ -171,11 +207,13 @@ export async function scanWorkspace(workspacePath: string) {
   const files: string[] = [];
   const descriptors: string[] = [];
   const playbooks: string[] = [];
+  const modules = new Map<string, string[]>();
+  const warnings: string[] = [];
   for (let i = 0; i < dirs.length && files.length < 2000; i++) {
-    const entries = await readdir(dirs[i], { withFileTypes: true }).catch(error => {
-      if (!i) throw error;
-      return [];
-    });
+    const entries = await optional(dirs[i], warnings, () => readdir(dirs[i], { withFileTypes: true })) ?? [];
+    if (basename(dirs[i]) === "modules") {
+      modules.set(dirname(dirs[i]), entries.filter(entry => entry.isDirectory()).map(entry => entry.name).sort());
+    }
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
       const path = join(dirs[i], entry.name);
       if (entry.isDirectory() && !ignored.has(entry.name) && dirs.length < 10000) dirs.push(path);
@@ -187,45 +225,38 @@ export async function scanWorkspace(workspacePath: string) {
       if (files.length >= 2000) break;
     }
   }
-  return { files, descriptors, playbooks };
+  return { files, descriptors, playbooks, directories: new Set(dirs), modules, warnings };
 }
 
-async function directory(path: string) {
-  return (await lstat(path).catch(() => undefined))?.isDirectory() ?? false;
-}
-
-async function componentAt(path: string, root?: string): Promise<AntoraComponentSummary | undefined> {
-  const source = await configSource(path, root);
+async function componentAt(path: string, warnings: string[], modules?: string[]): Promise<AntoraComponentSummary | undefined> {
+  const source = await configSource(path, warnings);
+  if (source === undefined || !modules) return;
   const rootDir = dirname(path);
-  const modulesDir = join(rootDir, "modules");
-  if (source === undefined || !await directory(modulesDir)) return;
   const descriptor = parseMinimalYaml(source);
-  const entries = await readdir(modulesDir, { withFileTypes: true }).catch(() => []);
-  // Component versions are identifiers: preserve e.g. 1.0 rather than 1.
-  const version = typeof descriptor.version === "number" ? /^version:\s*([\d.]+)\s*(?:#.*)?$/m.exec(source)?.[1] : undefined;
   return {
-    name: String(descriptor.name ?? basename(rootDir)), version: version ?? String(descriptor.version ?? ""),
+    name: String(descriptor.name ?? basename(rootDir)), version: String(descriptor.version ?? ""),
     title: descriptor.title == null ? undefined : String(descriptor.title), rootDir, antoraYmlPath: path,
-    modules: entries.filter(entry => entry.isDirectory()).map(entry => entry.name).sort(),
-    attributes: yamlAttributes(descriptor),
+    modules, attributes: yamlAttributes(descriptor),
   };
 }
 
 export async function discoverAntoraComponents(workspacePath: string, scan?: Awaited<ReturnType<typeof scanWorkspace>>) {
-  const { descriptors, playbooks } = scan ?? await scanWorkspace(workspacePath);
-  const components: AntoraComponentSummary[] = [];
-  for (const path of descriptors) {
-    const component = await componentAt(path);
-    if (component) components.push(component);
-  }
-  return { components, playbooks };
+  const { descriptors, playbooks, files, directories, modules, warnings: scanWarnings } = scan ?? await scanWorkspace(workspacePath);
+  const warnings = [...scanWarnings];
+  const found = await mapBounded(descriptors, 16, path => componentAt(path, warnings, modules.get(dirname(path))));
+  const components = found.filter(component => component !== undefined);
+  const byRoot = new Map(components.map(component => [component.rootDir, component]));
+  const defaults = await playbookAttributes(playbooks, warnings);
+  return { components, byRoot, playbooks, files, directories, defaults, warnings };
 }
 
-export async function playbookAttributes(playbooks: string[]) {
-  let attributes: Record<string, string> = {};
-  for (const path of playbooks) {
-    const source = await configSource(path);
-    if (source !== undefined) attributes = { ...attributes, ...yamlAttributes(parseMinimalYaml(source)) };
+export type AntoraDiscovery = Awaited<ReturnType<typeof discoverAntoraComponents>>;
+
+export async function playbookAttributes(playbooks: string[], warnings: string[] = []) {
+  const attributes: Record<string, string> = Object.create(null);
+  const sources = await mapBounded(playbooks, 16, path => configSource(path, warnings));
+  for (const source of sources) {
+    if (source !== undefined) Object.assign(attributes, yamlAttributes(parseMinimalYaml(source)));
   }
   return attributes;
 }
@@ -238,30 +269,57 @@ export function componentLocation(filePath: string, component: AntoraComponentSu
   return { moduleName, family: moduleName && families.includes(family) ? family : undefined };
 }
 
-export async function detectAntoraContext(filePath: string, workspacePath?: string): Promise<AntoraContext> {
-  const root = workspacePath ? await realpath(workspacePath) : undefined;
+// Avoid scanning ordinary workspaces on each preview.
+export async function findAntoraRoot(filePath: string, workspacePath?: string, warnings: string[] = []) {
   for (const dir of ancestors(filePath, workspacePath)) {
-    const component = await componentAt(join(dir, "antora.yml"), root);
-    if (!component) continue;
-    const { moduleName, family } = componentLocation(filePath, component);
-    const { playbooks } = await scanWorkspace(workspacePath ?? dir);
-    const attributes = { ...await playbookAttributes(playbooks), ...component.attributes };
-    attributes["page-component-name"] = component.name;
-    attributes["page-component-version"] = component.version;
-    if (component.title) attributes["page-component-title"] = component.title;
-    if (moduleName) {
-      attributes["page-module"] = moduleName;
-      for (const name of families.slice(1)) {
-        const path = join(dir, "modules", moduleName, name);
-        if (await directory(path)) attributes[`${name}dir`] = path;
-      }
-    }
-    return {
-      isAntora: true, rootDir: dir, componentName: component.name, componentVersion: component.version,
-      componentTitle: component.title, moduleName, family, playbookPath: playbooks[0], attributes,
-    };
+    const path = join(dir, "antora.yml");
+    if ((await optional(path, warnings, () => lstat(path)))?.isFile()) return workspacePath ?? dir;
   }
-  return { isAntora: false, attributes: {} };
+}
+
+export async function buildAntoraContext(filePath: string, workspacePath?: string, discovery?: AntoraDiscovery | null): Promise<AntoraContext> {
+  const plain = { isAntora: false, attributes: {} };
+  if (discovery === null) return plain;
+  if (!discovery) {
+    const root = await findAntoraRoot(filePath, workspacePath);
+    if (!root) return plain;
+    discovery = await discoverAntoraComponents(root);
+  }
+  const { byRoot, playbooks, defaults, directories } = discovery;
+  let component: AntoraComponentSummary | undefined;
+  for (const dir of ancestors(filePath, workspacePath)) {
+    component = byRoot.get(dir);
+    if (component) break;
+  }
+  if (!component) return plain;
+  const { moduleName, family } = componentLocation(filePath, component);
+  const attributes = { ...defaults, ...component.attributes };
+  attributes["page-component-name"] = component.name;
+  attributes["page-component-version"] = component.version;
+  if (component.title) attributes["page-component-title"] = component.title;
+  if (moduleName) {
+    attributes["page-module"] = moduleName;
+    for (const name of families.slice(1)) {
+      const path = join(component.rootDir, "modules", moduleName, name);
+      if (directories.has(path)) attributes[`${name}dir`] = path;
+    }
+  }
+  return {
+    isAntora: true, rootDir: component.rootDir, componentName: component.name, componentVersion: component.version,
+    componentTitle: component.title, moduleName, family, playbookPath: playbooks[0], attributes,
+  };
+}
+
+export function detectAntoraContext(filePath: string, workspacePath?: string) {
+  return buildAntoraContext(filePath, workspacePath);
+}
+
+function containingComponent(components: AntoraComponentSummary[], filePath: string) {
+  let best: AntoraComponentSummary | undefined;
+  for (const component of components) {
+    if ((!best || component.rootDir.length > best.rootDir.length) && isWithin(component.rootDir, filePath)) best = component;
+  }
+  return best;
 }
 
 export async function resolveAntoraTarget(target: string, fromFile: string, workspacePath: string,
@@ -274,7 +332,7 @@ export async function resolveAntoraTarget(target: string, fromFile: string, work
   const id = parseAntoraResourceId(target);
   if (!id) return { reason: `Invalid Antora resource: ${target}` };
   const available = components ?? (await discoverAntoraComponents(workspacePath)).components;
-  const current = available.filter(c => isWithin(c.rootDir, fromFile)).sort((a, b) => b.rootDir.length - a.rootDir.length)[0];
+  const current = containingComponent(available, fromFile);
   const here = current && componentLocation(fromFile, current);
   const name = id.component ?? current?.name;
   const module = id.module ?? here?.moduleName ?? "ROOT";

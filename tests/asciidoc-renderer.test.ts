@@ -29,7 +29,7 @@ test("both renderers apply attribute reassignments and unsets in source order", 
 });
 
 test("overridden external attributes remain visible before the first declaration", () => {
-  const doc = { ...parseAsciiDoc("{x}\n\n:x: new\n\n{x}"), externalAttributes: { x: "initial" } };
+  const doc = parseAsciiDoc("{x}\n\n:x: new\n\n{x}", { X: "initial" });
   assert.equal(renderAsciiDocToMarkdown(doc), "initial\n\nnew");
   assert.match(renderAsciiDocHtml(doc), /<p data-source-line="1">initial<\/p>\n<p data-source-line="5">new<\/p>/);
 });
@@ -40,6 +40,72 @@ test("header, TOC, nested blocks and images see attributes at their own position
   assert.match(output, /<title>Guide old<\/title>/);
   assert.match(output, /<nav [^>]*>.*href="#_old"[^>]*>old<.*href="#_new"[^>]*>new<.*<\/nav>/);
   assert.equal(renderAsciiDocToMarkdown(doc), "# Guide old\n\n## old\n\nold\n\n![](a/pic.png)\n\n## new\n\n![](b/pic.png)");
+});
+
+test("named and quoted image attributes agree across inline and block renderers", () => {
+  const doc = parseAsciiDoc('See image:x.png[alt=Cat,width=200] image:y.png["A, B",50%]\n\nimage::z.png[width=90,alt="A, B"]');
+  const output = renderAsciiDocHtml(doc);
+  assert.match(output, /src="x.png" alt="Cat" width="200"/);
+  assert.match(output, /src="y.png" alt="A, B" width="50%"/);
+  assert.match(output, /src="z.png" alt="A, B" width="90"/);
+  assert.equal(renderAsciiDocToMarkdown(doc), "See ![Cat](x.png) ![A, B](y.png)\n\n![A, B](z.png)");
+});
+
+test("Markdown image alt text containing commas or escaped brackets round-trips as one field", () => {
+  const input = 'See ![a,b](x.png) and ![a\\]b](y.png)\n\n![a,"b"](z.png)';
+  const { asciidoc } = convertMarkdownToAsciiDoc(input);
+  assert.ok(asciidoc.startsWith('See image:x.png["a,b"] and image:y.png["a\\]b"]'));
+  assert.equal(renderAsciiDocToMarkdown(parseAsciiDoc(asciidoc)), input);
+});
+
+test("Markdown listings select the shortest free AsciiDoc fence", () => {
+  const { asciidoc } = convertMarkdownToAsciiDoc("```ts\n------\n----\n```");
+  assert.equal(asciidoc, "[source,ts]\n-----\n------\n----\n-----");
+});
+
+test("line maps remap headings, nested blocks and table cells, escaping included paths", () => {
+  const output = html("== Title\n\n====\nNested\n====\n\n|===\n|Cell\n|===\n\nEnd", { lineMap: [
+    { renderedLine: 4, sourceLine: 3, sourceFile: 'sub/"a&b.adoc' },
+    { renderedLine: 1, sourceLine: 20, sourceFile: "root.adoc" },
+    { renderedLine: 8, sourceLine: 9, sourceFile: "table.adoc" },
+  ] });
+  assert.match(output, /<h2 data-source-line="20"/);
+  assert.match(output, /<p data-source-line="3" data-source-file="sub\/&quot;a&amp;b.adoc">Nested/);
+  assert.match(output, /<td data-source-line="9" data-source-file="table.adoc"/);
+  assert.match(output, /<p data-source-line="11">End/);
+});
+
+test("repeated TOCs emit one navigation tree including nested directives", () => {
+  const sections = Array.from({ length: 200 }, (_, i) => `== Part ${i}`).join("\n");
+  const output = html(":toc:\n" + "toc::[]\n".repeat(200) + "====\ntoc::[]\n====\n" + sections);
+  assert.equal(output.match(/<nav id="toc"/g)?.length, 1);
+  assert.equal(output.match(/href="#_part_199"/g)?.length, 2);
+  assert.ok(output.length < 100_000);
+});
+
+test("2,000 implicit xrefs share a bounded label budget; explicit labels survive", () => {
+  for (const size of [200, 1024]) {
+    const label = "L".repeat(size);
+    const doc = parseAsciiDoc(`[[here,${label}]]\nTarget\n\n${"<<here>> ".repeat(2000)}<<here,Explicit>>`);
+    for (const result of [renderAsciiDocHtml(doc), renderAsciiDocToMarkdown(doc)]) {
+      assert.ok(result.length <= 512_000);
+      assert.ok((result.match(/L{2,}/g) ?? []).join("").length <= 64_000);
+      assert.ok(!result.includes("L".repeat(257)));
+      assert.ok(result.includes("#here"));
+      assert.ok(result.includes("Explicit"));
+    }
+  }
+});
+
+test("aggregate output is capped with a clean truncation notice and a complete HTML frame", () => {
+  for (const source of ["A".repeat(520_000), ("B".repeat(2048) + "\n\n").repeat(300)]) {
+    const doc = parseAsciiDoc(source);
+    for (const result of [renderAsciiDocHtml(doc), renderAsciiDocToMarkdown(doc)]) {
+      assert.ok(result.length <= 512_000);
+      assert.match(result, /truncated/i);
+    }
+    assert.ok(renderAsciiDocHtml(doc).endsWith("</body></html>"));
+  }
 });
 
 test("preview sends unknown bare xrefs to the host, but scrolls local IDs and fragments", () => {
@@ -231,4 +297,12 @@ test("Markdown repair reports unterminated fences without interpreting their bod
   assert.match(result.warnings[0], /Unclosed code fence at line 1/);
   assert.equal(result.asciidoc, "[source,js]\n-----\n----\n**not bold**\n-----");
   assert.equal(parseAsciiDoc(result.asciidoc).blocks[0].closed, true);
+});
+
+test("standalone HTML export does not truncate large documents", () => {
+  const body = Array.from({ length: 600 }, (_, i) => `Paragraph ${i}: ${"x".repeat(900)}`).join("\n\n");
+  const source = `= Large Export\n\n${body}\n\nFINAL_EXPORT_MARKER`;
+  const html = renderAsciiDocHtml(parseAsciiDoc(source), { standalone: true });
+  assert.doesNotMatch(html, /Output truncated\./);
+  assert.match(html, /FINAL_EXPORT_MARKER/);
 });

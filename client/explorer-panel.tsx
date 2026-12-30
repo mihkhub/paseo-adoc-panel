@@ -1,20 +1,22 @@
-import { useEffect, useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useRpc, useWorkspace, useWorkspaceLayout, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { copyText, FlatList, Loading, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { z } from "zod";
-import { asciidocConvertMarkdownRpc, asciidocIndexWorkspaceRpc, type Diagnostic } from "../shared/contracts.ts";
+import { asciidocConvertMarkdownRpc, type Diagnostic } from "../shared/contracts.ts";
+import { SegmentControl, SeverityBadge, ToolbarButton } from "./adoc-modals.tsx";
+import { useWorkspaceIndex } from "./use-adoc-document";
 import {
-  errorMessage, openFile, pane, row, SegmentControl, SeverityBadge, stylesFor, ToolbarButton, wrap, type Theme,
+  conversionTarget, createRequestGate, errorMessage, indexWarning, invalidateWorkspaceIndex, openFile, pane, row, stylesFor, workspaceIndexKey, wrap,
+  type ConversionOverride, type Theme, type WorkspaceIndex,
 } from "./ui-helpers.ts";
 
 export const explorerParams = z.object({ convert: z.string().optional() });
 const tabs = ["Files", "Symbols", "Diagnostics", "Antora", "TODOs"] as const;
 type Tab = typeof tabs[number];
-type Index = z.output<typeof asciidocIndexWorkspaceRpc.output>;
 type Entry = { title: string; detail: string; path?: string; line?: number; severity?: Diagnostic["severity"] };
 
-function entries(index: Index, tab: Tab): Entry[] {
+function entries(index: WorkspaceIndex, tab: Tab): Entry[] {
   switch (tab) {
     case "Files": return index.files.map(file => ({
       title: file.title || file.relativePath, path: file.filePath,
@@ -42,8 +44,8 @@ function hostPath(directory: string, path: string) {
   return /^(?:[a-z]:[\\/]|[\\/])/i.test(path) ? path : `${directory.replace(/[\\/]$/, "")}/${path}`;
 }
 
-function ConvertDialog({ theme, directory, initialPath, onClose, onSaved }: {
-  theme: Theme; directory: string; initialPath: string; onClose(): void; onSaved(path: string): void;
+function ConvertDialog({ theme, directory, indexKey, initialPath, onClose, onSaved }: {
+  theme: Theme; directory: string; indexKey: string; initialPath: string; onClose(): void; onSaved(path: string): void;
 }) {
   const convert = useRpc(asciidocConvertMarkdownRpc);
   const toast = useToast();
@@ -54,8 +56,11 @@ function ConvertDialog({ theme, directory, initialPath, onClose, onSaved }: {
   const [output, setOutput] = useState("");
   const [result, setResult] = useState<z.output<typeof asciidocConvertMarkdownRpc.output>>();
   const [busy, setBusy] = useState(false);
+  const [requests] = useState(createRequestGate);
+  useLayoutEffect(() => requests.invalidate, [requests]);
   const pasted = mode === "Paste";
   async function run(writeFile: boolean) {
+    const current = requests.begin();
     setBusy(true);
     try {
       // For pasted input the RPC uses the source path's directory as its save root;
@@ -64,13 +69,15 @@ function ConvertDialog({ theme, directory, initialPath, onClose, onSaved }: {
         filePath: hostPath(directory, pasted ? "pasted.md" : path.trim()),
         ...(pasted && { source }), writeFile, ...(output.trim() && { outputPath: output.trim() }),
       });
+      if (next.outputPath) invalidateWorkspaceIndex(indexKey);
+      if (!current()) return;
       setResult(next);
       if (next.outputPath) {
         toast.show(`Saved ${next.outputPath}`, { variant: "success" });
         onSaved(next.outputPath);
       }
-    } catch (error) { toast.error(errorMessage(error)); }
-    finally { setBusy(false); }
+    } catch (error) { if (current()) toast.error(errorMessage(error)); }
+    finally { if (current()) setBusy(false); }
   }
   return <Modal open title="Convert Markdown → AsciiDoc" onOpenChange={open => { if (!open && !busy) onClose(); }}>
     <Modal.Content>
@@ -103,32 +110,20 @@ function ConvertDialog({ theme, directory, initialPath, onClose, onSaved }: {
   </Modal>;
 }
 
-export function AsciiDocExplorerPanel({ theme, layout, workspaceId, params, revision }: PluginWorkspacePanelProps<z.infer<typeof explorerParams>>) {
+export function AsciiDocExplorerPanel({ theme, host, layout, workspaceId, params, revision }: PluginWorkspacePanelProps<z.infer<typeof explorerParams>>) {
   const workspace = useWorkspace(workspaceId, w => ({ name: w.name, directory: w.directory }));
   const directory = workspace?.directory;
   const workspaceLayout = useWorkspaceLayout(workspaceId);
-  const load = useRpc(asciidocIndexWorkspaceRpc);
+  const indexKey = workspaceIndexKey(host.id, directory);
+  const { index, loading, error } = useWorkspaceIndex(indexKey, directory, revision);
   const toast = useToast();
   const styles = stylesFor(theme);
-  const [index, setIndex] = useState<Index>();
-  const [refresh, setRefresh] = useState(0);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
   const [query, setQuery] = useState("");
   const [tab, setTab] = useState<Tab>("Files");
-  const [convert, setConvert] = useState(params.convert);
-  useEffect(() => { setConvert(params.convert); }, [params.convert, revision]);
-  useEffect(() => {
-    if (!directory) return;
-    let active = true;
-    setLoading(true);
-    setError("");
-    load({ workspacePath: directory, includeDiagnostics: true }).then(
-      result => { if (active) setIndex(result); },
-      reason => { if (active) setError(errorMessage(reason)); },
-    ).finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
-  }, [directory, load, refresh, revision]);
+  const [override, setOverride] = useState<ConversionOverride>();
+  const convert = conversionTarget(params.convert, revision, override);
+  const setConvert = (path?: string) => setOverride({ revision, requested: params.convert, path });
+  const warning = indexWarning(index);
   const all = useMemo(() => index ? entries(index, tab) : [], [index, tab]);
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -138,12 +133,12 @@ export function AsciiDocExplorerPanel({ theme, layout, workspaceId, params, revi
     try { openFile(workspaceLayout, path, line); }
     catch (reason) { toast.error(errorMessage(reason)); }
   }
-  if (!directory) return <Text style={styles.muted}>Workspace unavailable.</Text>;
+  if (!directory || !indexKey) return <Text style={styles.muted}>Workspace unavailable.</Text>;
   return <View style={{ ...pane, backgroundColor: theme.colors.surface0, padding: layout.compact ? 8 : 12, gap: 8 }}>
     <View style={row}>
       <Text numberOfLines={1} style={[styles.title, { flex: 1 }]}>{workspace.name}</Text>
       <ToolbarButton theme={theme} icon="RefreshCw" disabled={loading} label={loading ? "Indexing…" : "Refresh"}
-        onPress={() => setRefresh(n => n + 1)} />
+        onPress={() => invalidateWorkspaceIndex(indexKey)} />
     </View>
     <ToolbarButton theme={theme} label="Convert Markdown → AsciiDoc" icon="FileOutput" onPress={() => setConvert("")} />
     <TextInput accessibilityLabel="Search workspace index" style={styles.input} value={query} onChangeText={setQuery}
@@ -151,6 +146,7 @@ export function AsciiDocExplorerPanel({ theme, layout, workspaceId, params, revi
     <ScrollView horizontal style={{ flexGrow: 0, flexShrink: 0 }} contentContainerStyle={row}>
       <SegmentControl<Tab> theme={theme} options={tabs} value={tab} onChange={setTab} />
     </ScrollView>
+    {!!warning && <Text selectable style={[styles.muted, { color: theme.colors.statusWarning }]}>{warning}</Text>}
     {!!error && <Text selectable style={[styles.text, { color: theme.colors.statusDanger }]}>{error}</Text>}
     {loading && !index ? <Loading /> : <FlatList key={tab} style={pane} data={visible} keyboardShouldPersistTaps="handled"
       keyExtractor={(item, i) => `${item.path}:${item.line}:${i}`}
@@ -161,7 +157,7 @@ export function AsciiDocExplorerPanel({ theme, layout, workspaceId, params, revi
         {item.severity && <SeverityBadge theme={theme} severity={item.severity} />}
         <Text style={styles.title}>{item.title}</Text><Text style={styles.muted}>{item.detail}</Text>
       </Pressable>} />}
-    {convert !== undefined && <ConvertDialog key={revision} theme={theme} initialPath={convert} directory={directory}
-      onClose={() => setConvert(undefined)} onSaved={path => { setConvert(undefined); setRefresh(n => n + 1); open(path); }} />}
+    {convert !== undefined && <ConvertDialog key={JSON.stringify([indexKey, revision, convert])} theme={theme} indexKey={indexKey}
+      initialPath={convert} directory={directory} onClose={() => setConvert()} onSaved={path => { setConvert(); open(path); }} />}
   </View>;
 }

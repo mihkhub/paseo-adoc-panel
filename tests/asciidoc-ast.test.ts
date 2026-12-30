@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { asciidocExportRpc, asciidocIndexWorkspaceRpc, asciidocRenderPreviewRpc } from "../shared/contracts.ts";
 import {
-  buildOutline, generateSectionId, getBreadcrumbsAtLine, parseAntoraResourceId,
-  parseAsciiDoc, resolveAttributes,
+  buildOutline, generateSectionId, getBreadcrumbsAtLine, getBreadcrumbsFromOutline, getOpaqueLineRanges,
+  isLineOpaque, parseAntoraResourceId, parseAsciiDoc, parseMacroAttrList, replayAttributesToLine,
+  resolveAttributes, selectListingDelimiter,
 } from "../shared/asciidoc-ast.ts";
 
 test("header and attribute ranges survive CRLF, continuations, overrides and unsets", () => {
@@ -20,6 +22,100 @@ test("header and attribute ranges survive CRLF, continuations, overrides and uns
   assert.equal(Object.hasOwn(doc.attributes, "a"), false);
   assert.equal(resolveAttributes("{PRODUCT}: {summary} {a} \\{product}", doc.attributes), "Paseo: one two three {a} {product}");
   assert.deepEqual(doc.attributeUsages.map(u => [u.name, u.line, u.column]), [["summary", 10, 5]]);
+});
+
+test("attribute replay starts from normalized external values, then overrides and unsets in order", () => {
+  const external = { X: "old" };
+  const doc = parseAsciiDoc("{x}\n\n:x: new\n\n{x}", external);
+  external.X = "changed";
+  assert.deepEqual(doc.externalAttributes, { x: "old" });
+  assert.equal(doc.attributes.x, "new");
+  assert.equal(replayAttributesToLine(doc, 1).x, "old");
+  assert.equal(replayAttributesToLine(doc, 2, { X: "extra" }).x, "extra");
+  assert.equal(replayAttributesToLine(doc, 3, { x: "extra" }).x, "new");
+  assert.equal(replayAttributesToLine(doc, 5).x, "new");
+  const unset = parseAsciiDoc(":!x:\n:x: again\n:x!:", { x: "old" });
+  assert.equal(Object.hasOwn(replayAttributesToLine(unset, 1), "x"), false);
+  assert.equal(replayAttributesToLine(unset, 2).x, "again");
+  assert.equal(Object.hasOwn(replayAttributesToLine(unset, 3), "x"), false);
+});
+
+test("macro attributes share quoting and escape rules with AST metadata and block macros", () => {
+  const raw = String.raw`"a=b",,'quoted, arg',alt="a,b",width=200,title="a \"quote\"",path=C:\docs,one\,two,John's,final`;
+  const expected = { positional: ["a=b", "", "quoted, arg", "one,two", "John's", "final"],
+    named: { alt: "a,b", width: "200", title: 'a "quote"', path: "C:\\docs" } };
+  const [image] = parseAsciiDoc(`image::pic.png[${raw}]`).blocks;
+  assert.deepEqual(image.positional, expected.positional);
+  assert.deepEqual({ ...image.attributes }, expected.named);
+  assert.deepEqual(parseMacroAttrList(raw), expected);
+  assert.deepEqual(parseMacroAttrList(""), { positional: [], named: {} });
+  assert.deepEqual(parseMacroAttrList('alt="the ""red, green"" key",200'), { positional: ["200"], named: { alt: 'the "red, green" key' } });
+  const [block] = parseAsciiDoc(String.raw`[source#id.role%opt,ts,title='a \'quote\', b']` + "\n----\n----").blocks;
+  assert.deepEqual([block.language, block.anchorId, block.roles, block.options, block.title], ["ts", "id", ["role"], ["opt"], "a 'quote', b"]);
+});
+
+test("inline opaque spans do not reserve IDs or index references and preserve real source columns", () => {
+  const hidden = "[[ghost]] <<no>> xref:hidden[] {skip}";
+  const line = ["`[[ghost]]`", "`" + hidden + "`", `+++${hidden}+++`, `$$${hidden}$$`, `pass:[${hidden}]`,
+    "[[real]] xref:yes[] {keep}"].join(" ");
+  const doc = parseAsciiDoc(line + "\n\n`[[_title]]`\n\n== Title");
+  assert.deepEqual(doc.anchors.map(a => a.id), ["real", "_title"]);
+  assert.equal(doc.anchors[0].column, line.indexOf("[[real]]") + 1);
+  assert.deepEqual(doc.xrefs.map(x => [x.target, x.column]), [["yes", line.indexOf("xref:yes") + 1]]);
+  assert.deepEqual(doc.attributeUsages.map(a => [a.name, a.column]), [["keep", line.indexOf("{keep}") + 1]]);
+});
+
+test("masking opaque content keeps the original labels on surrounding macros and references", () => {
+  const doc = parseAsciiDoc("xref:real[`{code}`] <<other,$$raw$$>> [[id,+++text+++]]");
+  assert.deepEqual(doc.xrefs.map(x => x.text), ["`{code}`", "$$raw$$"]);
+  assert.equal(doc.macros[0].text, "`{code}`");
+  assert.equal(doc.anchors[0].reftext, "+++text+++");
+  assert.deepEqual(doc.attributeUsages, []);
+});
+
+test("nested verbatim fences suspend semantic indexing until their exact closing delimiter", () => {
+  for (const container of ["====", "--", "****"]) {
+    for (const [delimiter, kind] of [["----", "source"], ["-----", "listing"], ["....", "literal"], ["++++", "passthrough"], ["////", "comment"]]) {
+      const doc = parseAsciiDoc([container, kind === "source" ? "[source,ts]" : "", delimiter, "[[nested]]", container,
+        "xref:ghost[] <<no>> {skip}", delimiter, "[[real]] <<yes>> {keep}", container].join("\n"));
+      assert.deepEqual(doc.anchors.map(a => a.id), ["real"]);
+      assert.deepEqual(doc.xrefs.map(x => x.target), ["yes"]);
+      assert.deepEqual(doc.attributeUsages.map(a => a.name), ["keep"]);
+      assert.equal(doc.blocks[0].endLine, 9);
+      assert.deepEqual(getOpaqueLineRanges(doc), [{ startLine: 3, endLine: 7, kind }]);
+      for (let n = 1; n <= 9; n++) assert.equal(isLineOpaque(doc, n), n >= 3 && n <= 7);
+    }
+  }
+});
+
+test("opaque ranges include front matter, comments, literals and unfinished fenced blocks", () => {
+  const doc = parseAsciiDoc("---\ntitle: private\n---\n// comment\n\n indented\n\n[source,ts]\n----\ncode");
+  assert.deepEqual(getOpaqueLineRanges(doc), [
+    { startLine: 1, endLine: 3, kind: "frontmatter" }, { startLine: 4, endLine: 4, kind: "comment" },
+    { startLine: 6, endLine: 6, kind: "literal" }, { startLine: 9, endLine: 10, kind: "source" },
+  ]);
+  for (let n = 0; n <= 11; n++) assert.equal(isLineOpaque(doc, n), [1, 2, 3, 4, 6, 9, 10].includes(n));
+  for (const n of [NaN, 2.5]) assert.equal(isLineOpaque(doc, n), false);
+});
+
+test("listing delimiters skip trimmed collisions, but not gaps or embedded runs", () => {
+  assert.equal(selectListingDelimiter("----text\n-----"), "----");
+  assert.equal(selectListingDelimiter(" ---- \r\n-----\n-------"), "------");
+  assert.equal(selectListingDelimiter("....\n......\n----", "."), ".....");
+});
+
+test("preview, workspace and export contracts accept legacy inputs and retain optional fields", () => {
+  const preview = { html: "", markdown: "", outline: [], diagnostics: [], attributes: {}, antoraContext: { isAntora: false, attributes: {} },
+    includedFiles: [], configFiles: [], preprocessorWarnings: [], renderMs: 0 };
+  const mapped = { ...preview, lineMap: [{ renderedLine: 1, sourceFile: "a.adoc", sourceLine: 2 }], hasExpandedIncludes: true };
+  for (const data of [preview, mapped]) assert.deepEqual(asciidocRenderPreviewRpc.output.parse(data), data);
+  for (const bad of [{ sourceLine: 0 }, { renderedLine: 1.5 }]) {
+    assert.equal(asciidocRenderPreviewRpc.output.safeParse({ ...mapped, lineMap: [{ ...mapped.lineMap[0], ...bad }] }).success, false);
+  }
+  const index = { files: [], symbols: [], diagnostics: [], antoraComponents: [], playbooks: [], todos: [], indexedAt: "now" };
+  for (const data of [index, { ...index, partialWarnings: ["unreadable"] }]) assert.deepEqual(asciidocIndexWorkspaceRpc.output.parse(data), data);
+  const input = { filePath: "a.adoc", format: "html" };
+  for (const data of [input, { ...input, previewOnly: true }]) assert.deepEqual(asciidocExportRpc.input.parse(data), data);
 });
 
 test("section IDs honor changing sectids, explicit IDs, duplicate titles and substitutions", () => {
@@ -137,6 +233,14 @@ test("outline and breadcrumbs respect nesting and sibling boundaries", () => {
   assert.deepEqual(getBreadcrumbsAtLine(doc, 7).map(n => n.title), ["Start", "API", "Sample"]);
   assert.deepEqual(getBreadcrumbsAtLine(doc, 11).map(n => n.title), ["End", "last.svg"]);
   assert.deepEqual(getBreadcrumbsAtLine(doc, 12), []);
+});
+
+test("breadcrumbs reuse the supplied outline independently of the document", () => {
+  const doc = parseAsciiDoc("== Start\n=== API\n.Sample\n----\ncode\n----\n== End");
+  const outline = buildOutline(doc);
+  const paths = doc.lines.map((_, i) => getBreadcrumbsAtLine(doc, i + 1));
+  doc.sections.length = doc.blocks.length = 0;
+  for (const [i, path] of paths.entries()) assert.deepEqual(getBreadcrumbsFromOutline(outline, i + 1), path);
 });
 
 test("Antora resource IDs distinguish version, component, module, family, path and fragment", () => {

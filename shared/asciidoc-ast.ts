@@ -14,6 +14,8 @@ export interface AsciiDocDocument extends LineRange {
   lines: string[];
   frontMatter?: LineRange & { format: "yaml" | "toml"; content: string };
   header?: DocumentHeader;
+  /** Normalized input, before header or body entries change attributes. */
+  externalAttributes: Record<string, string>;
   attributes: Record<string, string>;
   attributeEntries: AttributeEntry[];
   attributeUsages: AttributeUsage[];
@@ -21,6 +23,8 @@ export interface AsciiDocDocument extends LineRange {
   sections: SectionNode[];
   /** Content blocks only; header, metadata, attributes and headings are separate. */
   blocks: BlockNode[];
+  /** Non-overlapping and in source order, including nested verbatim blocks. */
+  opaqueLineRanges: OpaqueLineRange[];
   tables: TableModel[];
   anchors: AnchorDef[];
   xrefs: XrefRef[];
@@ -57,10 +61,16 @@ export interface SectionNode extends LineRange {
 }
 
 export type BlockKind =
-  | "paragraph" | "listing" | "source" | "literal" | "example" | "admonition"
+  | "paragraph" | "listing" | "source" | "literal" | "example" | "admonition" | "frontmatter"
   | "sidebar" | "quote" | "verse" | "open" | "passthrough" | "comment" | "table"
   | "ulist" | "olist" | "dlist" | "thematic-break" | "page-break"
   | "image" | "video" | "audio" | "include" | "ifdef" | "ifndef" | "ifeval" | "endif" | "toc";
+
+export interface OpaqueLineRange {
+  startLine: number;
+  endLine: number;
+  kind: BlockKind;
+}
 
 export interface BlockNode extends LineRange {
   kind: BlockKind;
@@ -299,6 +309,46 @@ function stringMap(): Record<string, string> {
   return Object.create(null);
 }
 
+export function replayAttributesToLine(doc: AsciiDocDocument, line: number, extra: Record<string, string> = {}): Record<string, string> {
+  const attributes = Object.assign(stringMap(), doc.externalAttributes);
+  for (const [name, value] of Object.entries(extra)) attributes[name.toLowerCase()] = value;
+  for (const entry of doc.attributeEntries) {
+    if (entry.line > line) break;
+    if (entry.unset) delete attributes[entry.name];
+    else attributes[entry.name] = entry.value;
+  }
+  return attributes;
+}
+
+export function getOpaqueLineRanges(doc: AsciiDocDocument): OpaqueLineRange[] {
+  return doc.opaqueLineRanges;
+}
+
+export function isLineOpaque(doc: AsciiDocDocument, line: number): boolean {
+  if (!Number.isInteger(line)) return false;
+  const ranges = getOpaqueLineRanges(doc);
+  let low = 0, high = ranges.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    const range = ranges[mid];
+    if (line < range.startLine) high = mid;
+    else if (line > range.endLine) low = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
+export function selectListingDelimiter(content: string, char: "-" | "." = "-"): string {
+  const lengths = new Set<number>();
+  for (const raw of content.split(/[\r\n]/)) {
+    const text = raw.trim();
+    if (text[0] === char && /^(?:-{4,}|\.{4,})$/.test(text)) lengths.add(text.length);
+  }
+  let length = 4;
+  while (lengths.has(length)) length++;
+  return char.repeat(length);
+}
+
 function newBlock(line: number): BlockNode {
   return { kind: "paragraph", line, endLine: line, content: "", attributes: stringMap(), positional: [], roles: [], options: [] };
 }
@@ -312,8 +362,9 @@ function splitFields(value: string, separator: string): { text: string; index: n
     const char = value[i];
     if (char === "\\") i++;
     else if (quote) {
-      if (char === quote) quote = "";
-    } else if (char === '"' || char === "'") quote = char;
+      if (char === quote && value[i + 1] === quote) i++;
+      else if (char === quote) quote = "";
+    } else if ((char === '"' || char === "'") && (i === from || /[=\s]/.test(value[i - 1]))) quote = char;
     else if (char === separator) {
       fields.push({ text: value.slice(from, i), index: from });
       from = i + 1;
@@ -328,15 +379,31 @@ function unquote(text: string): string {
     ? text.slice(1, -1).replaceAll('""', '"') : text;
 }
 
+// Metadata also needs the original field position for style/role shorthand.
+function* macroFields(raw: string) {
+  if (!raw.trim()) return;
+  for (const { text, index } of splitFields(raw, ",")) {
+    const field = text.trim();
+    const named = /^([\w.-]+)\s*=/.exec(field);
+    const value = named ? field.slice(named[0].length).trim() : field;
+    yield { key: named?.[1], first: index === 0, quoted: /^["']/.test(value),
+      text: unquote(value).replace(/\\([\\'",\]])/g, "$1") };
+  }
+}
+
+export function parseMacroAttrList(raw: string): { positional: string[]; named: Record<string, string> } {
+  const positional: string[] = [];
+  const named = stringMap();
+  for (const { key, text } of macroFields(raw)) {
+    if (key) named[key] = text;
+    else positional.push(text);
+  }
+  return { positional, named: { ...named } };
+}
+
 function readAttributes(block: BlockNode, raw: string, metadata: boolean): void {
-  if (!raw) return;
-  const fields = splitFields(raw, ",");
-  for (const [index, field] of fields.entries()) {
-    const value = field.text.trim();
-    const named = /^([\w.-]+)\s*=/.exec(value);
-    if (named) {
-      const key = named[1];
-      const text = unquote(value.slice(named[0].length).trim());
+  for (const { key, text, first, quoted } of macroFields(raw)) {
+    if (key) {
       block.attributes[key] = text;
       if (key === "options" || key === "opts") {
         for (const option of text.split(/[,\s]+/)) if (option) block.options.push(option);
@@ -347,19 +414,20 @@ function readAttributes(block: BlockNode, raw: string, metadata: boolean): void 
       if (key === "id") block.anchorId = text;
       if (key === "title") block.title = text;
       if (key === "style") block.style = text;
-    } else if (metadata && index === 0) {
-      const style = value.split(/[.#%]/, 1)[0];
+    } else if (metadata && first) {
+      const style = quoted ? text : text.split(/[.#%]/, 1)[0];
       if (style) {
-        block.style = unquote(style);
-        block.positional.push(block.style);
+        block.style = style;
+        block.positional.push(style);
       }
-      for (const token of value.matchAll(/([.#%])([^.#%\s]+)/g)) {
+      if (quoted) continue;
+      for (const token of text.matchAll(/([.#%])([^.#%\s]+)/g)) {
         if (token[1] === "#") block.anchorId = token[2];
         if (token[1] === ".") block.roles.push(token[2]);
         if (token[1] === "%") block.options.push(token[2]);
       }
-    } else if (value.startsWith("%")) block.options.push(value.slice(1));
-    else block.positional.push(unquote(value));
+    } else if (!quoted && text.startsWith("%")) block.options.push(text.slice(1));
+    else block.positional.push(text);
   }
   if (block.style === "source") block.language = block.attributes.language ?? block.positional[1];
 }
@@ -464,34 +532,64 @@ function scanTodos(doc: AsciiDocDocument, text: string, line: number): void {
   }
 }
 
-function scanUsages(doc: AsciiDocDocument, text: string, line: number): void {
+// Keep offsets in UTF-16 source columns, even when a span contains a macro
+// with its own brackets (e.g. pass:[xref:target[label] {ignored}]).
+function maskOpaqueInline(text: string): string {
+  const spans = /(?<!\\)(?:``.*?``|`[^`]+`|\+\+\+.*?\+\+\+|\$\$.*?\$\$|\bpass:[\w,-]*\[)/g;
+  let match, from = 0;
+  const parts: string[] = [];
+  while ((match = spans.exec(text))) {
+    if (match[0].startsWith("pass:")) {
+      let depth = 1;
+      while (depth && spans.lastIndex < text.length) {
+        const char = text[spans.lastIndex++];
+        if (char === "\\" && spans.lastIndex < text.length) spans.lastIndex++;
+        else if (char === "[") depth++;
+        else if (char === "]") depth--;
+      }
+    }
+    parts.push(text.slice(from, match.index), " ".repeat(spans.lastIndex - match.index));
+    from = spans.lastIndex;
+  }
+  if (!from) return text;
+  parts.push(text.slice(from));
+  return parts.join("");
+}
+
+function scanUsages(doc: AsciiDocDocument, text: string, line: number): string {
+  text = maskOpaqueInline(text);
   for (const match of text.matchAll(attributeReference)) {
     if (match[0][0] !== "\\") doc.attributeUsages.push({ ...range(line, match.index, match[0].length), name: match[1] });
   }
+  return text;
 }
 
 function scanInline(doc: AsciiDocDocument, text: string, line: number, seen: Set<string>): void {
-  scanUsages(doc, text, line);
+  const visible = scanUsages(doc, text, line);
   // Consume whole words and candidate targets, including incomplete ones.
   // Otherwise each hyphen in a-b-c- or colon in a:b:c: retries the suffix.
-  if (!text.includes("[") && !text.includes("<<")) return;
+  if (!visible.includes("[") && !visible.includes("<<")) return;
   const token = /\[\[([^,\s\[\]]+)(?:,([^\[\]]*))?\]\]|<<([^<>,]+)(?:,([^<>]*))?>>|\b([a-zA-Z][\w-]*)(?::([^\s<>\[\]]*)(?:\[((?:\\.|[^\\\[\]])*)\])?)?/g;
-  for (const match of text.matchAll(token)) {
+  for (const match of visible.matchAll(token)) {
     if (text[match.index - 1] === "\\") continue;
     const [, id, reftext, angle, label, name, target, body] = match;
     if (name && body === undefined) continue;
     const position = range(line, match.index, match[0].length);
-    if (name) doc.macros.push({ ...position, name, target, text: body, block: false });
+    // Tokenize the mask but retain the raw content before ], ]] or >>.
+    const masked = reftext ?? label ?? body;
+    const end = match.index + match[0].length - (name ? 1 : 2);
+    const content = masked === undefined ? undefined : text.slice(end - masked.length, end);
+    if (name) doc.macros.push({ ...position, name, target, text: content ?? "", block: false });
     if (angle || name === "xref") {
-      doc.xrefs.push({ ...position, target: angle ?? target, text: label ?? body, syntax: angle ? "angle" : "macro" });
+      doc.xrefs.push({ ...position, target: angle ?? target, text: content, syntax: angle ? "angle" : "macro" });
     } else if (id || name === "anchor") {
       seen.add(id ?? target);
-      doc.anchors.push({ ...position, id: id ?? target, reftext: reftext ?? body, kind: "inline", generated: false });
+      doc.anchors.push({ ...position, id: id ?? target, reftext: content, kind: "inline", generated: false });
     }
   }
 }
 
-function recordMacro(doc: AsciiDocDocument, match: RegExpExecArray, line: number, block: BlockNode): void {
+function recordMacro(doc: AsciiDocDocument, match: RegExpExecArray, line: number, block: BlockNode, opaque = false): void {
   const [, name, target, text] = match;
   const position = range(line, 0, match[0].length);
   doc.macros.push({ ...position, name, target, text, block: true });
@@ -501,7 +599,7 @@ function recordMacro(doc: AsciiDocDocument, match: RegExpExecArray, line: number
   if (name === "include") {
     doc.includes.push({ ...position, target, attributes: block.attributes, options: block.options, rawAttributes: text });
   }
-  scanUsages(doc, match[0], line);
+  if (!opaque) scanUsages(doc, match[0], line);
 }
 
 function readHeader(doc: AsciiDocDocument, line: number): number {
@@ -557,25 +655,56 @@ function readEntry(doc: AsciiDocDocument, match: RegExpExecArray, line: number):
   return entry;
 }
 
+const opaqueKinds = new Set<BlockKind>(["listing", "source", "literal", "passthrough", "comment", "frontmatter"]);
+
+function delimitedKind(delimiter: string, style?: string): BlockKind {
+  if (style === "source" || style === "listing" || style === "literal" || style === "verse") return style;
+  if (style === "pass" || style === "passthrough") return "passthrough";
+  if (style && /^(NOTE|TIP|IMPORTANT|WARNING|CAUTION)$/.test(style)) return "admonition";
+  return delimiter === "--" ? "open" : delimitedKinds[delimiter[0]];
+}
+
+// Consume verbatim fences as a unit, so a container delimiter in their body
+// cannot terminate the parent. Include directives still run at preprocess time.
+function scanOpaqueBody(doc: AsciiDocDocument, startLine: number, delimiter: string, kind: BlockKind): number {
+  let end = startLine + 1;
+  while (end <= doc.lines.length && doc.lines[end - 1].trimEnd() !== delimiter) {
+    const text = doc.lines[end - 1];
+    if (kind === "comment") scanTodos(doc, text, end);
+    else if (text.startsWith("include::")) {
+      const macro = blockMacro.exec(text);
+      if (macro) recordMacro(doc, macro, end, newBlock(end), true);
+    }
+    end++;
+  }
+  doc.opaqueLineRanges.push({ startLine, endLine: Math.min(end, doc.lines.length), kind });
+  return end;
+}
+
 function readDelimited(doc: AsciiDocDocument, block: BlockNode, delimiter: string, seen: Set<string>): void {
   const { lines } = doc;
   block.delimiter = delimiter;
-  block.kind = delimiter === "--" ? "open" : delimitedKinds[delimiter[0]];
-  if (block.style === "source") block.kind = "source";
-  else if (block.style === "verse") block.kind = "verse";
-  else if (block.style && /^(NOTE|TIP|IMPORTANT|WARNING|CAUTION)$/.test(block.style)) block.kind = "admonition";
-  let end = block.line + 1;
+  block.kind = delimitedKind(delimiter, block.style);
+  let end = opaqueKinds.has(block.kind) ? scanOpaqueBody(doc, block.line, delimiter, block.kind) : block.line + 1;
   while (end <= lines.length && lines[end - 1].trimEnd() !== delimiter) {
     const text = lines[end - 1];
-    if (block.kind === "comment") scanTodos(doc, text, end);
-    else {
-      const macro = blockMacro.exec(text);
-      if (macro && macro[1] === "include") recordMacro(doc, macro, end, newBlock(end));
-      else if (!["listing", "literal", "source", "passthrough"].includes(block.kind)) {
-        if (text.startsWith("//")) scanTodos(doc, text, end);
-        else if (macro) recordMacro(doc, macro, end, newBlock(end));
-        else scanInline(doc, text, end, seen);
+    if (delimiterLine.test(text)) {
+      const fence = text.trimEnd();
+      const metadata = metadataLine.exec(lines[end - 2]);
+      const nested = newBlock(end);
+      if (metadata) readAttributes(nested, metadata[1], true);
+      const kind = delimitedKind(fence, nested.style);
+      if (opaqueKinds.has(kind)) {
+        end = scanOpaqueBody(doc, end, fence, kind) + 1;
+        continue;
       }
+    } else if (text.startsWith("//")) {
+      scanTodos(doc, text, end);
+      doc.opaqueLineRanges.push({ startLine: end, endLine: end, kind: "comment" });
+    } else {
+      const macro = blockMacro.exec(text);
+      if (macro) recordMacro(doc, macro, end, newBlock(end));
+      else scanInline(doc, text, end, seen);
     }
     end++;
   }
@@ -596,7 +725,8 @@ export function parseAsciiDoc(source: string, externalAttributes: Record<string,
   const attributes = stringMap();
   for (const [name, value] of Object.entries(externalAttributes)) attributes[name.toLowerCase()] = value;
   const doc: AsciiDocDocument = {
-    source, lines, line: 1, endLine: lines.length, attributes, attributeEntries: [], attributeUsages: [],
+    source, lines, line: 1, endLine: lines.length, externalAttributes: { ...attributes }, attributes,
+    attributeEntries: [], attributeUsages: [], opaqueLineRanges: [],
     sections: [], blocks: [], tables: [], anchors: [], xrefs: [], includes: [], macros: [], todos: [],
   };
   let line = 1;
@@ -604,6 +734,7 @@ export function parseAsciiDoc(source: string, externalAttributes: Record<string,
     const close = lines.indexOf(lines[0], 1);
     if (close > 0) {
       doc.frontMatter = { line, endLine: close + 1, format: lines[0] === "---" ? "yaml" : "toml", content: lines.slice(1, close).join("\n") };
+      doc.opaqueLineRanges.push({ startLine: line, endLine: close + 1, kind: "frontmatter" });
       line = close + 2;
     }
   }
@@ -724,6 +855,7 @@ export function parseAsciiDoc(source: string, externalAttributes: Record<string,
       }
     }
     if (!block.delimiter) {
+      if (opaqueKinds.has(block.kind)) doc.opaqueLineRanges.push({ startLine: line, endLine: block.endLine, kind: block.kind });
       block.content = lines.slice(line - 1, block.endLine).join("\n");
       if (note) block.content = block.content.slice(text.length - note[2].length);
     }
@@ -775,8 +907,12 @@ export function buildOutline(doc: AsciiDocDocument): OutlineNode[] {
 }
 
 export function getBreadcrumbsAtLine(doc: AsciiDocDocument, line: number): BreadcrumbItem[] {
+  return getBreadcrumbsFromOutline(buildOutline(doc), line);
+}
+
+export function getBreadcrumbsFromOutline(outline: readonly OutlineNode[], line: number): BreadcrumbItem[] {
   const path: BreadcrumbItem[] = [];
-  let nodes = buildOutline(doc);
+  let nodes = outline;
   while (nodes.length) {
     const current = nodes.find(node => node.line <= line && line <= node.endLine);
     if (!current) break;

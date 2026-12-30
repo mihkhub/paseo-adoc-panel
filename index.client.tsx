@@ -2,7 +2,6 @@ import type { PluginActionContribution, PluginClientContext, PluginWorkspaceLayo
 import { AdocPanel } from "./client/adoc-panel.tsx";
 import { AsciiDocExplorerPanel, explorerParams } from "./client/explorer-panel.tsx";
 import { AsciiDocSettingsScreen } from "./client/settings-screen.tsx";
-import { toggleActions } from "./client/ui-helpers.ts";
 import {
   ASCIIDOC_EXPLORER_PANEL_ID, ASCIIDOC_FILE_EXTENSIONS, ASCIIDOC_FILE_PANEL_ID, ASCIIDOC_FILENAMES, ASCIIDOC_SETTINGS_ID,
 } from "./shared/contracts.ts";
@@ -20,8 +19,8 @@ const editorActions = [
   ["asciidoc.layout.editor", "Editor only", "FilePen", "Mod+Alt+1"],
   ["asciidoc.layout.split", "Split editor and preview", "Columns2", "Mod+Alt+2"],
   ["asciidoc.layout.preview", "Preview only", "Eye", "Mod+Alt+3"],
-  [toggleActions["asciidoc.toggleOutline"], "Toggle outline", "ListTree", "Mod+Alt+O"],
-  [toggleActions["asciidoc.toggleDiagnostics"], "Toggle diagnostics", "TriangleAlert", "Mod+Alt+D"],
+  ["asciidoc.toggle-outline", "Toggle outline", "ListTree", "Mod+Alt+O"],
+  ["asciidoc.toggle-diagnostics", "Toggle diagnostics", "TriangleAlert", "Mod+Alt+D"],
 ] as const;
 
 function explorer(layout: PluginWorkspaceLayout, convert?: string) {
