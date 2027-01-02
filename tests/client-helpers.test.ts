@@ -11,9 +11,13 @@ import {
   defaultConvertOutputPath, formatTabCountLabel, formatVersionDiagnostic, getCursorLineCol, getOffsetForLine, getWorkspaceIndex,
   indexWarning, insertText, invalidateWorkspaceIndex, mapPreviewLineToSource, mapSourceLineToPreview, measuredRowCount,
   normalizeEditorInput, parseCustomAttributeInput, previewAnalysis, previewContent, previewImageOrigins, reconcileMeasuredRows,
-  restoreFileEol, schedulePreview, smartEnterChange, standaloneHtml, stripPreviewBridge, stylesFor, summarizeInspections,
+  replaceMeasuredRows, restoreFileEol, schedulePreview, smartEnterChange, standaloneHtml, stripPreviewBridge, stylesFor, summarizeInspections,
   watchWorkspaceIndex, workspaceIndexKey, type Preview, type PreviewFrame, type Theme, type WorkspaceIndex,
 } from "../client/ui-helpers.ts";
+import {
+  createWebTextareaMeasurer, getDefaultWebDomEnv, observeWebTextarea, resolveTextareaElement, type WebDomElement, type WebDomEnv,
+  type WebResizeObserverEntry,
+} from "../client/web.ts";
 
 test("stripPreviewBridge preserves content and reveals hidden panels without interactive controls", () => {
   const preview = renderAsciiDocHtml(parseAsciiDoc("[source,javascript]\n----\nconst x = 1;\n----"), { enableCodeExecution: true });
@@ -179,25 +183,293 @@ test("reconcileMeasuredRows trims deleted lines and ignores out-of-bounds measur
   assert.deepEqual(prev, [2, 1, 3]);
 });
 
-test("SourceEditor uses measured gutter rows instead of estimating wraps from character counts", () => {
+test("replaceMeasuredRows reuses unchanged state and copies and normalizes replacements", () => {
+  const prev = Object.freeze([2, 1, 3]);
+  assert.equal(replaceMeasuredRows(prev, [2, 1, 3]), prev);
+  const next = Object.freeze([2, 4, 3]);
+  const changed = replaceMeasuredRows(prev, next);
+  assert.notEqual(changed, next);
+  assert.deepEqual(changed, [2, 4, 3]);
+  assert.deepEqual(replaceMeasuredRows(prev, [0, -1, NaN, Infinity, 2.9]), [1, 1, 1, 1, 2]);
+  const empty: number[] = [];
+  assert.equal(replaceMeasuredRows(empty, []), empty);
+  assert.deepEqual(replaceMeasuredRows(prev, empty), []);
+  assert.deepEqual(replaceMeasuredRows(empty, [1]), [1]);
+});
+
+test("resolveTextareaElement follows direct, queried and nested native refs", () => {
+  const textarea = { tagName: "TEXTAREA" };
+  assert.equal(resolveTextareaElement(textarea), textarea);
+  const wrapper = { querySelector(selector: string) {
+    assert.equal(selector, "textarea");
+    return textarea;
+  } };
+  assert.equal(resolveTextareaElement(wrapper), textarea);
+  const nested = { _node: { getNode: () => ({ getScrollableNode: () => textarea }) } };
+  assert.equal(resolveTextareaElement(nested), textarea);
+  assert.equal(resolveTextareaElement({ _node: nested }), textarea);
+  assert.equal(resolveTextareaElement({ _node: { _node: nested } }), null);
+});
+
+test("resolveTextareaElement rejects cycles, unrelated elements and missing refs", () => {
+  const cycle = { getNode() { return this; } };
+  for (const candidate of [cycle, { tagName: "INPUT" }, { querySelector: () => null }, null, undefined]) {
+    assert.equal(resolveTextareaElement(candidate), null);
+  }
+});
+
+function fakeWebDom(scale = 1, glyphWidth?: number) {
+  class Element implements WebDomElement {
+    tagName = "DIV";
+    clientWidth = 0;
+    style: Record<string, string> = {};
+    textContent: string | null = null;
+    parentNode: Element | null = null;
+    children: Element[] = [];
+    appendChild(child: Element) {
+      this.children.push(child);
+      child.parentNode = this;
+    }
+    removeChild(child: Element) {
+      const index = this.children.indexOf(child);
+      assert.notEqual(index, -1);
+      this.children.splice(index, 1);
+      child.parentNode = null;
+    }
+    getBoundingClientRect() {
+      // Both the probe and the line divs inherit the actual mirror layout, not the textarea fixture.
+      let host: Element = this;
+      while (host.parentNode && !host.style.width) host = host.parentNode;
+      const { width, paddingLeft, paddingRight, fontFamily, lineHeight } = host.style;
+      const usable = parseFloat(width) - parseFloat(paddingLeft) - parseFloat(paddingRight);
+      const columns = Math.floor(usable / (glyphWidth ?? (fontFamily === "sans-serif" ? 5.35 : 8)));
+      const rows = Math.ceil((this.textContent?.length ?? 0) / columns);
+      return { height: rows * parseFloat(lineHeight) * scale };
+    }
+  }
+  const body = new Element();
+  const textarea = new Element();
+  textarea.tagName = "TEXTAREA";
+  textarea.clientWidth = 596;
+  const computed = {
+    fontFamily: "sans-serif", lineHeight: "19px", paddingLeft: "8px", paddingRight: "8px", paddingTop: "8px", paddingBottom: "",
+  };
+  const env: WebDomEnv = {
+    document: { body, createElement: () => new Element() },
+    getComputedStyle(element) {
+      assert.equal(element, textarea);
+      return computed;
+    },
+  };
+  return { env, body, textarea, computed };
+}
+
+test("index.adoc: web wraps follow the textarea's computed proportional font, not the monospace editor style", () => {
+  const { env, body, textarea, computed } = fakeWebDom();
+  const measurer = createWebTextareaMeasurer(env);
+  const lines = [384, 226, 153].map(n => "x".repeat(n)).concat([84, 87, 91, 95].map(n => "* ".padEnd(n, "x")));
+  assert.deepEqual(measurer.measure(textarea, lines, true, 21), {
+    rows: [4, 3, 2, 1, 1, 1, 1], lineHeight: 19, paddingTop: 8, paddingBottom: 8,
+  });
+  const { style } = body.children[0];
+  assert.equal(style.fontFamily, computed.fontFamily);
+  assert.equal(style.width, "596px");
+  assert.equal(style.paddingLeft, "8px");
+  assert.equal(style.paddingRight, "8px");
+  computed.fontFamily = "monospace";
+  assert.deepEqual(measurer.measure(textarea, lines, true, 21)?.rows, [6, 4, 3, 2, 2, 2, 2]);
+});
+
+test("web measurer wraps at the fractional content width and restores the rounded client width fallback", () => {
+  const { env, body, textarea } = fakeWebDom(1, 10);
+  const measurer = createWebTextareaMeasurer(env);
+  textarea.clientWidth = 216;
+  const measure = (width?: number) => measurer.measure(textarea, ["x".repeat(20)], true, 19, width);
+  assert.deepEqual(measure()?.rows, [1]);
+  const { style } = body.children[0];
+  assert.deepEqual(measure(199.75)?.rows, [2]);
+  assert.equal(style.boxSizing, "content-box");
+  assert.equal(style.width, "199.75px");
+  assert.equal(style.paddingLeft, "0px");
+  assert.equal(style.paddingRight, "0px");
+  for (const width of [undefined, 0, -1, NaN, Infinity]) {
+    assert.deepEqual(measure(width)?.rows, [1]);
+    assert.equal(style.boxSizing, "border-box");
+    assert.equal(style.width, "216px");
+    assert.equal(style.paddingLeft, "8px");
+    assert.equal(style.paddingRight, "8px");
+  }
+  textarea.clientWidth = 0;
+  assert.equal(measure(199.75), null);
+});
+
+test("web measurer ignores invalid client widths without creating or mutating the mirror", () => {
+  const { env, body, textarea } = fakeWebDom();
+  const measurer = createWebTextareaMeasurer(env);
+  textarea.clientWidth = 0;
+  assert.equal(measurer.measure(textarea, ["hidden"], true, 19), null);
+  assert.equal(body.children.length, 0);
+  textarea.clientWidth = 596;
+  measurer.measure(textarea, ["visible"], true, 19);
+  const host = body.children[0];
+  for (const width of [0, -1, NaN, Infinity]) {
+    textarea.clientWidth = width;
+    assert.equal(measurer.measure(textarea, ["hidden"], true, 19), null);
+    assert.equal(host.style.width, "596px");
+    assert.equal(host.children[1].children[0].textContent, "visible");
+  }
+});
+
+test("web measurer preserves blank rows, reuses and trims line divs, and clears them without soft wrap", () => {
+  const { env, body, textarea } = fakeWebDom();
+  const measurer = createWebTextareaMeasurer(env);
+  const measure = (lines: string[], wrap = true) => measurer.measure(textarea, lines, wrap, 21);
+  assert.deepEqual(measure(["", "second"])?.rows, [1, 1]);
+  const container = body.children[0].children[1];
+  const first = container.children[0];
+  assert.equal(first.textContent, " ");
+  assert.deepEqual(measure(["edited"])?.rows, [1]);
+  assert.equal(container.children.length, 1);
+  assert.equal(container.children[0], first);
+  assert.equal(first.textContent, "edited");
+  assert.deepEqual(measure(["edited", "", "x".repeat(109)])?.rows, [1, 1, 2]);
+  assert.equal(container.children.length, 3);
+  assert.equal(container.children[0], first);
+  assert.equal(body.children.length, 1);
+  assert.deepEqual(measure(["still here"], false), { rows: [], lineHeight: 19, paddingTop: 8, paddingBottom: 8 });
+  assert.equal(container.children.length, 0);
+});
+
+test("web measurer uses scaled probe height over CSS and fallback heights and parses fractional vertical padding", () => {
+  const { env, textarea, computed } = fakeWebDom(1.5);
+  computed.paddingTop = "12.5px";
+  computed.paddingBottom = "6.25px";
+  const measurer = createWebTextareaMeasurer(env);
+  assert.deepEqual(measurer.measure(textarea, ["x".repeat(153)], true, 21), {
+    rows: [2], lineHeight: 28.5, paddingTop: 12.5, paddingBottom: 6.25,
+  });
+});
+
+test("web measurer disposal detaches the host and permanently disables measurement", () => {
+  const { env, body, textarea } = fakeWebDom();
+  const measurer = createWebTextareaMeasurer(env);
+  assert.ok(measurer.measure(textarea, ["line"], true, 19));
+  assert.equal(body.children.length, 1);
+  measurer.dispose();
+  assert.equal(body.children.length, 0);
+  assert.equal(measurer.measure(textarea, ["line"], true, 19), null);
+  assert.equal(body.children.length, 0);
+});
+
+test("observeWebTextarea forwards fractional content widths, reports font readiness and disconnects on cleanup", async () => {
+  const { env, textarea } = fakeWebDom();
+  const ready = Promise.resolve();
+  env.document.fonts = { ready };
+  let resize!: (entries?: readonly WebResizeObserverEntry[]) => void;
+  let observed: WebDomElement | null = null;
+  env.ResizeObserver = class {
+    constructor(notify: typeof resize) { resize = notify; }
+    observe(element: WebDomElement) { observed = element; }
+    disconnect() { observed = null; }
+  };
+  const widths: (number | null | undefined)[] = [];
+  const cleanup = observeWebTextarea(textarea, width => widths.push(width), env);
+  assert.equal(observed, textarea);
+  resize([{ contentBoxSize: [{ inlineSize: 199.75 }], contentRect: { width: 200 } }]);
+  resize([{ contentBoxSize: { inlineSize: 180.5 } }]);
+  resize([{ contentRect: { width: 185.25 } }]);
+  resize([{ contentBoxSize: [{ inlineSize: Infinity }], contentRect: { width: 125.75 } }]);
+  resize([{ contentBoxSize: { inlineSize: 0 }, contentRect: { width: -1 } }]);
+  assert.deepEqual(widths, [199.75, 180.5, 185.25, 125.75, null]);
+  resize();
+  assert.equal(widths.length, 6);
+  await ready;
+  assert.deepEqual(widths.slice(5), [null, undefined]);
+  cleanup();
+  assert.equal(observed, null);
+  resize([{ contentRect: { width: 300.5 } }]);
+  assert.equal(widths.length, 7);
+});
+
+test("observeWebTextarea tolerates absent ResizeObserver and ignores fonts ready after cleanup", async () => {
+  const { env, textarea } = fakeWebDom();
+  let calls = 0;
+  const notify = () => calls++;
+  observeWebTextarea(textarea, notify, env)();
+  const ready = Promise.resolve();
+  env.document.fonts = { ready };
+  const cleanup = observeWebTextarea(textarea, notify, env);
+  cleanup();
+  await ready;
+  assert.equal(calls, 0);
+});
+
+test("getDefaultWebDomEnv is unavailable in Node", () => {
+  assert.equal(getDefaultWebDomEnv(), null);
+});
+
+function readSourceEditor() {
   const panel = readFileSync(new URL("../client/adoc-panel.tsx", import.meta.url), "utf8");
   const editor = panel.match(/^function SourceEditor\b[\s\S]*?^}$/m)?.[0];
   assert.ok(editor, "SourceEditor function not found");
+  return { panel, editor };
+}
+
+test("SourceEditor uses measured gutter rows instead of estimating wraps from character counts", () => {
+  const { panel, editor } = readSourceEditor();
+  assert.match(panel, /import \{[^}]*createWebTextareaMeasurer[^}]*observeWebTextarea[^}]*resolveTextareaElement[^}]*\} from "\.\/web\.ts"/);
+  assert.match(editor, /const isWeb = Platform\.OS === "web"/);
+  const webEffects = [...editor.matchAll(/useLayoutEffect\(\(\) => \{\s*if \(!isWeb\) return;([\s\S]*?)^  \}, \[/gm)]
+    .map(match => match[1]).join("\n");
+  assert.match(webEffects, /createWebTextareaMeasurer\(\)/);
+  assert.match(webEffects, /const textarea = getTextarea\(\)/);
+  assert.match(webEffects, /observeWebTextarea\(textarea, remeasure\)/);
+  assert.match(webEffects, /replaceMeasuredRows\(prev, result\.rows\)/);
+  assert.match(editor, /\[webActive, setWebActive\] = useState\(false\)/);
+  assert.match(editor, /const mirror = useMemo\(\(\) => webActive \? null : \([\s\S]*?<MirrorLine\b[^>]*onMeasure=\{onMeasure\}/);
+  assert.match(editor, /\{mirror\}\s*<TextInput\b/);
   assert.match(editor, /setTimeout\(flushMeasurements, 0\)/);
   assert.match(editor, /applyMeasuredRowUpdates\(prev, lineCount, batch\)/);
   assert.doesNotMatch(editor, /\breconcileMeasuredRows\s*\(/);
   assert.match(editor, /<Text\b[^>]*numberOfLines=\{1\}[^>]*onLayout=\{onMeasureUnit\}[^>]*>\{" "\}<\/Text>/);
   assert.match(editor, /\bmeasuredRowCount\(rawHeight, effectiveLineHeightRef\.current\)/);
   assert.match(editor, /rawHeightsRef\.current\.forEach\([\s\S]*?flushMeasurements\(\)/);
-  assert.match(editor, /metrics\.totalRows \* effectiveLineHeight/);
+  assert.match(editor, /\bbuildMeasuredGutter\s*\(/);
+  assert.doesNotMatch(editor, /Math\.ceil\s*\(\s*line\.length\s*\/\s*columns\s*\)/);
+});
+
+test("SourceEditor reattaches late refs and scopes observed content width to the current textarea", () => {
+  const { editor } = readSourceEditor();
+  assert.match(editor, /resolveTextareaElement\(input\.current\) \?\? resolveTextareaElement\(fieldRef\.current\)/);
+  assert.match(editor, /const setInputRef = useCallback\([^]*?input\.current = node;\s*checkAttachment\(\)/);
+  assert.match(editor, /const setFieldRef = useCallback\([^]*?fieldRef\.current = node;\s*checkAttachment\(\)/);
+  assert.match(editor, /<View ref=\{setFieldRef\}[^]*?<TextInput ref=\{setInputRef\}/);
+  assert.match(editor, /isWeb && getTextarea\(\) !== .*observedRef\.current\?\.textarea.*setRefTick\(tick => tick \+ 1\)/);
+  assert.match(editor, /remeasure\(\);\s*\}, \[[^\]]*\brefTick\b/);
+  assert.match(editor, /observedRef\.current\?\.textarea !== textarea[^}]*observedContentWidthRef\.current = undefined/);
+  assert.match(editor, /if \(contentWidth !== undefined\) observedContentWidthRef\.current = contentWidth/);
+  assert.match(editor, /measurerRef\.current\?\.measure\([^)]*observedContentWidthRef\.current\)/);
+});
+
+test("SourceEditor lets measured web content shrink below stale content height", () => {
+  const { editor } = readSourceEditor();
+  assert.match(editor, /const minHeight = webActive && webPadding !== null\s*\? metrics\.totalRows \* effectiveLineHeight \+ webPadding\.top \+ webPadding\.bottom\s*: Math\.max\(height, metrics\.totalRows \* effectiveLineHeight \+ 16\)/);
+  assert.match(editor, /style=\{\{ \.\.\.mirrorLineStyle, [^}]*\bminHeight,/);
+});
+
+test("SourceEditor keeps jumps pending until web measurement and cancels both timers on interaction", () => {
+  const { editor } = readSourceEditor();
   assert.match(editor, /pendingJumpRef\.current = index/);
-  assert.match(editor, /if \(pendingJumpRef\.current !== null\) scrollToLine\(pendingJumpRef\.current\);\s*\}, \[measuredRows, effectiveLineHeight, softWrap\]/);
+  assert.match(editor, /input\.current\?\.focus\(\);\s*[^\n]*scrollToLine\(index\);\s*\}, 0\);\s*return cancelPendingJump/);
+  assert.match(editor, /const webMeasured = webPadding !== null/);
+  assert.match(editor, /scrollToLine\(pendingJumpRef\.current\);\s*\}, \[measuredRows, effectiveLineHeight, softWrap, webMeasured\]/);
+  assert.match(editor, /if \(webActive && !webMeasured\) return;\s*settleTimerRef\.current = setTimeout\(cancelPendingJump, 350\);\s*return clearSettleTimer;\s*\}, \[focusRequest, webActive, webMeasured\]/);
+  assert.match(editor, /clearTimeout\(settleTimerRef\.current\)/);
+  assert.match(editor, /function cancelPendingJump\(\) \{\s*clearSettleTimer\(\);[^}]*clearTimeout\(focusTimerRef\.current\)/);
   assert.match(editor, /onChangeText=\{raw => \{\s*cancelPendingJump\(\)/);
   assert.match(editor, /onSelectionChange=[\s\S]*?cancelPendingJump\(\);\s*setSelection\(next\)/);
   assert.match(editor, /onScrollBeginDrag=\{cancelPendingJump\}/);
   assert.match(editor, /onScroll=\{event => \{[\s\S]*?programmaticScrollYRef\.current[\s\S]*?cancelPendingJump\(\)/);
-  assert.match(editor, /\bbuildMeasuredGutter\s*\(/);
-  assert.doesNotMatch(editor, /Math\.ceil\s*\(\s*line\.length\s*\/\s*columns\s*\)/);
 });
 
 test("line sync round-trips root lines and disambiguates included files and conditionals", () => {
@@ -365,7 +637,7 @@ test("failed or invalidated scans never poison or evict a fresh index", async ()
 
 test("formatVersionDiagnostic joins plugin identity with optional host and platform metadata", () => {
   const base = `${PLUGIN_DISPLAY_NAME} ${PLUGIN_VERSION_LABEL} (${PLUGIN_ID})`;
-  assert.equal(base, "Paseo AsciiDoc v0.3.1 (adoc-panel)");
+  assert.equal(base, "Paseo AsciiDoc v0.3.2 (adoc-panel)");
   assert.equal(formatVersionDiagnostic(), base);
   assert.equal(formatVersionDiagnostic(undefined, undefined), base);
   assert.equal(formatVersionDiagnostic("   ", "\t"), base);

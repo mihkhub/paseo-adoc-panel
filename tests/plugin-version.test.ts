@@ -97,7 +97,7 @@ function sharedBoundaryViolations(relativePath: string, source: string) {
   return violations;
 }
 
-test("plugin metadata, manifest, contract source, and changelog stay synchronized at 0.3.1", () => {
+test("plugin metadata, manifest, contract source, and changelog stay synchronized at 0.3.2", () => {
   const pkg = readJson<{ name: string; version: string }>("package.json");
   const lock = readJson<{
     name?: string;
@@ -108,8 +108,8 @@ test("plugin metadata, manifest, contract source, and changelog stay synchronize
   const contracts = read("shared/contracts.ts");
   const changelog = read("CHANGELOG.md");
 
-  assert.equal(PLUGIN_VERSION, "0.3.1");
-  assert.equal(PLUGIN_VERSION_LABEL, "v0.3.1");
+  assert.equal(PLUGIN_VERSION, "0.3.2");
+  assert.equal(PLUGIN_VERSION_LABEL, "v0.3.2");
   assert.equal(PLUGIN_ID, "adoc-panel");
   assert.equal(PLUGIN_DISPLAY_NAME, "Paseo AsciiDoc");
   assert.equal(PLUGIN_REPOSITORY_URL, "https://github.com/mihkhub/paseo-adoc-panel");
@@ -133,10 +133,12 @@ test("plugin metadata, manifest, contract source, and changelog stay synchronize
   assert.ok(contracts.includes("export const PLUGIN_VERSION_LABEL = `v${PLUGIN_VERSION}`;"));
 
   assert.equal(hasReleaseHeading(changelog, PLUGIN_VERSION), true, `missing heading ## [${PLUGIN_VERSION}]`);
+  assert.equal(hasReleaseHeading(changelog, "0.3.2"), true, "missing 0.3.2 release heading");
   assert.equal(hasReleaseHeading(changelog, "0.3.1"), true, "missing 0.3.1 release heading");
   assert.equal(hasReleaseHeading(changelog, "0.3.0"), true, "missing 0.3.0 release heading");
   assert.equal(hasReleaseHeading(changelog, "0.2.0"), true, "missing 0.2.0 release heading");
   assert.equal(hasReleaseHeading(changelog, "0.1.0"), true, "missing 0.1.0 release heading");
+  assert.match(changelog, /^## \[0\.3\.2\] - 2027-01-02$/m);
   assert.match(changelog, /^## \[0\.3\.1\] - 2027-01-02$/m);
   assert.match(changelog, /^## \[0\.3\.0\] - 2026-12-31$/m);
   assert.equal(hasReleaseHeading("## [0.2.0] - 2026-12-30\n", "0.20.0"), false);

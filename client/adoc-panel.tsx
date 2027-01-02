@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentRef } from "react";
-import { Pressable, Text, View, type LayoutChangeEvent, type TextStyle } from "react-native";
+import { Platform, Pressable, Text, View, type LayoutChangeEvent, type TextStyle } from "react-native";
 import { useActionHandler, useActionScope, useSettings, type PluginFilePanelProps } from "@getpaseo/plugin/client";
 import { copyText, HtmlFrame, Icon, Loading, Markdown, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { z } from "zod";
@@ -9,9 +9,10 @@ import {
 } from "../shared/contracts.ts";
 import { AuthorMenu, Diagnostics, SegmentControl, ToolbarButton } from "./adoc-modals.tsx";
 import { useAdocDocument } from "./use-adoc-document";
+import { createWebTextareaMeasurer, observeWebTextarea, resolveTextareaElement, type WebDomElement } from "./web.ts";
 import {
   applyMeasuredRowUpdates, buildGutterNumbers, buildMeasuredGutter, errorMessage, formatVersionDiagnostic, getCursorLineCol,
-  measuredRowCount, normalizeEditorInput, pane, previewImageOrigins, row, smartEnterChange, stylesFor, wrap,
+  measuredRowCount, normalizeEditorInput, pane, previewImageOrigins, replaceMeasuredRows, row, smartEnterChange, stylesFor, wrap,
   type Selection, type Theme,
 } from "./ui-helpers.ts";
 
@@ -51,7 +52,9 @@ function SourceEditor({ theme, platform, source, selection, setSelection, onChan
   theme: Theme; platform: string; source: string; selection: Selection; setSelection(value: Selection): void;
   onChange(value: string): void; softWrap: boolean; focusRequest: number;
 }) {
+  const isWeb = Platform.OS === "web";
   const input = useRef<ComponentRef<typeof TextInput>>(null);
+  const fieldRef = useRef<ComponentRef<typeof View>>(null);
   const enter = useRef<Selection | null>(null);
   const nativeCaret = useRef<number | null>(null);
   const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
@@ -64,12 +67,82 @@ function SourceEditor({ theme, platform, source, selection, setSelection, onChan
   const gutter = Math.ceil(String(lines.length).length * (styles.code.fontSize * 0.65)) + 20;
   const [unitLineHeight, setUnitLineHeight] = useState(0);
   const effectiveLineHeight = unitLineHeight > 0 ? unitLineHeight : lineHeight;
+  const [webActive, setWebActive] = useState(false);
+  const [webPadding, setWebPadding] = useState<{ top: number; bottom: number } | null>(null);
+  const webMeasured = webPadding !== null;
+  const measurerRef = useRef<ReturnType<typeof createWebTextareaMeasurer> | null>(null);
+  const observedRef = useRef<{ textarea: WebDomElement; disconnect: () => void } | null>(null);
+  const observedContentWidthRef = useRef<number | undefined>(undefined);
+  const [refTick, setRefTick] = useState(0);
+  const getTextarea = useCallback(() => resolveTextareaElement(input.current) ?? resolveTextareaElement(fieldRef.current), []);
+  const checkAttachment = useCallback(() => {
+    if (isWeb && getTextarea() !== (observedRef.current?.textarea ?? null)) setRefTick(tick => tick + 1);
+  }, [isWeb, getTextarea]);
+  const setInputRef = useCallback((node: ComponentRef<typeof TextInput> | null) => {
+    input.current = node;
+    checkAttachment();
+  }, [checkAttachment]);
+  const setFieldRef = useCallback((node: ComponentRef<typeof View> | null) => {
+    fieldRef.current = node;
+    checkAttachment();
+  }, [checkAttachment]);
+  const linesRef = useRef(lines);
+  const softWrapRef = useRef(softWrap);
+  const lineHeightRef = useRef(lineHeight);
+  useLayoutEffect(() => {
+    if (!isWeb) return;
+    const measurer = createWebTextareaMeasurer();
+    measurerRef.current = measurer;
+    return () => {
+      observedRef.current?.disconnect();
+      observedRef.current = null;
+      observedContentWidthRef.current = undefined;
+      measurer.dispose();
+      measurerRef.current = null;
+    };
+  }, [isWeb]);
+  useLayoutEffect(() => {
+    if (!isWeb) return;
+    linesRef.current = lines;
+    softWrapRef.current = softWrap;
+    lineHeightRef.current = lineHeight;
+    const textarea = getTextarea();
+    if (observedRef.current?.textarea !== textarea) {
+      observedRef.current?.disconnect();
+      observedRef.current = null;
+      observedContentWidthRef.current = undefined;
+    }
+    setWebActive(!!textarea);
+    if (!textarea) {
+      setWebPadding(null);
+      return;
+    }
+    // The observer outlives edits; measure only the latest committed input.
+    const remeasure = (contentWidth?: number | null) => {
+      if (contentWidth !== undefined) observedContentWidthRef.current = contentWidth ?? undefined;
+      const result = measurerRef.current?.measure(textarea, linesRef.current, softWrapRef.current, lineHeightRef.current,
+        observedContentWidthRef.current);
+      if (!result) {
+        setWebPadding(null);
+        return;
+      }
+      setUnitLineHeight(prev => Math.abs(prev - result.lineHeight) > 0.01 ? result.lineHeight : prev);
+      setWebPadding(prev => prev?.top === result.paddingTop && prev.bottom === result.paddingBottom
+        ? prev : { top: result.paddingTop, bottom: result.paddingBottom });
+      if (softWrapRef.current) setMeasuredRows(prev => replaceMeasuredRows(prev, result.rows));
+      else setMeasuredRows(prev => prev.length ? [] : prev);
+    };
+    observedRef.current ??= { textarea, disconnect: observeWebTextarea(textarea, remeasure) };
+    remeasure();
+  }, [isWeb, getTextarea, refTick, source, softWrap, lineHeight, styles.code.fontFamily, width, height]);
+
   const effectiveLineHeightRef = useRef(effectiveLineHeight);
   const linesLengthRef = useRef(lines.length);
   const rawHeightsRef = useRef<number[]>([]);
   const pendingIndicesRef = useRef(new Set<number>());
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useLayoutEffect(() => {
+    if (observedRef.current) return;
     setUnitLineHeight(0);
     setMeasuredRows(prev => prev.length ? [] : prev);
     return () => {
@@ -78,9 +151,9 @@ function SourceEditor({ theme, platform, source, selection, setSelection, onChan
       rawHeightsRef.current = [];
       pendingIndicesRef.current.clear();
     };
-  }, [lineHeight, styles.code.fontFamily, softWrap]);
+  }, [webActive, lineHeight, styles.code.fontFamily, softWrap]);
   useLayoutEffect(() => {
-    if (lines.length < linesLengthRef.current) {
+    if (!observedRef.current && lines.length < linesLengthRef.current) {
       rawHeightsRef.current.length = Math.min(rawHeightsRef.current.length, lines.length);
       setMeasuredRows(prev => applyMeasuredRowUpdates(prev, lines.length, []));
     }
@@ -98,41 +171,48 @@ function SourceEditor({ theme, platform, source, selection, setSelection, onChan
     if (batch.size) setMeasuredRows(prev => applyMeasuredRowUpdates(prev, lineCount, batch));
   }, []);
   const onMeasure = useCallback((index: number, event: LayoutChangeEvent) => {
-    if (index >= linesLengthRef.current) return;
+    if (observedRef.current || index >= linesLengthRef.current) return;
     rawHeightsRef.current[index] = event.nativeEvent.layout.height;
     pendingIndicesRef.current.add(index);
     if (flushTimerRef.current === null) flushTimerRef.current = setTimeout(flushMeasurements, 0);
   }, [flushMeasurements]);
   const onMeasureUnit = useCallback((event: LayoutChangeEvent) => {
+    if (observedRef.current) return;
     const unit = event.nativeEvent.layout.height;
     if (Number.isFinite(unit) && unit > 0) setUnitLineHeight(unit);
   }, []);
   useLayoutEffect(() => {
     effectiveLineHeightRef.current = effectiveLineHeight;
+    if (observedRef.current) return;
     // The probe can arrive after some or all of the per-line layout events.
     if (flushTimerRef.current !== null) clearTimeout(flushTimerRef.current);
     rawHeightsRef.current.forEach((_, index) => pendingIndicesRef.current.add(index));
     flushMeasurements();
   }, [effectiveLineHeight, flushMeasurements]);
   const mirrorLineStyle = useMemo(() => ({ ...styles.code, lineHeight }), [styles.code, lineHeight]);
-  const mirror = useMemo(() => (
+  const mirror = useMemo(() => webActive ? null : (
     <View key={`${lineHeight}:${styles.code.fontFamily}:${softWrap}`} pointerEvents="none" accessible={false}
       accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
       style={{ position: "absolute", top: 0, left: 0, right: 0, padding: 8, opacity: 0 }}>
       <Text numberOfLines={1} style={[mirrorLineStyle, { position: "absolute", top: 0, left: 0 }]} onLayout={onMeasureUnit}>{" "}</Text>
       {softWrap && lines.map((line, i) => <MirrorLine key={i} index={i} line={line} style={mirrorLineStyle} onMeasure={onMeasure} />)}
     </View>
-  ), [softWrap, lineHeight, styles.code.fontFamily, lines, mirrorLineStyle, onMeasureUnit, onMeasure]);
+  ), [webActive, softWrap, lineHeight, styles.code.fontFamily, lines, mirrorLineStyle, onMeasureUnit, onMeasure]);
   const metrics = useMemo(() => softWrap
     ? buildMeasuredGutter(lines.length, measuredRows)
     : { labels: buildGutterNumbers(lines.length), offsets: undefined, totalRows: lines.length },
     [softWrap, lines.length, measuredRows]);
+  // On web the reported content height can include the previous minHeight after a deletion.
+  const minHeight = webActive && webPadding !== null
+    ? metrics.totalRows * effectiveLineHeight + webPadding.top + webPadding.bottom
+    : Math.max(height, metrics.totalRows * effectiveLineHeight + 16);
   const maxLength = useMemo(() => softWrap ? 0 : lines.reduce((max, line) => Math.max(max, line.length), 0), [softWrap, lines]);
   // A jump can mount the editor before any mirror measurements are available.
   const offsetsRef = useRef(metrics.offsets);
   const pendingJumpRef = useRef<number | null>(null);
   const programmaticScrollYRef = useRef<number | null>(null);
   const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useLayoutEffect(() => { offsetsRef.current = metrics.offsets; }, [metrics.offsets]);
   function scrollToLine(index: number) {
     const offset = offsetsRef.current?.[index] ?? index;
@@ -140,7 +220,12 @@ function SourceEditor({ theme, platform, source, selection, setSelection, onChan
     programmaticScrollYRef.current = y;
     scroll.current?.scrollTo({ y, animated: false });
   }
+  function clearSettleTimer() {
+    if (settleTimerRef.current !== null) clearTimeout(settleTimerRef.current);
+    settleTimerRef.current = null;
+  }
   function cancelPendingJump() {
+    clearSettleTimer();
     pendingJumpRef.current = null;
     programmaticScrollYRef.current = null;
     if (focusTimerRef.current !== null) clearTimeout(focusTimerRef.current);
@@ -153,23 +238,23 @@ function SourceEditor({ theme, platform, source, selection, setSelection, onChan
     focusTimerRef.current = setTimeout(() => {
       focusTimerRef.current = null;
       input.current?.focus();
-      scrollToLine(index);
+      if (pendingJumpRef.current === index) scrollToLine(index);
     }, 0);
-    const settleTimer = setTimeout(() => {
-      pendingJumpRef.current = null;
-      programmaticScrollYRef.current = null;
-    }, 350);
-    return () => {
-      clearTimeout(settleTimer);
-      cancelPendingJump();
-    };
+    return cancelPendingJump;
   }, [focusRequest]);
   useEffect(() => {
-    if (pendingJumpRef.current !== null) scrollToLine(pendingJumpRef.current);
-  }, [measuredRows, effectiveLineHeight, softWrap]);
-  const field = <View style={{ flex: 1, minWidth: 0, position: "relative" }}>
+    if (pendingJumpRef.current !== null && focusTimerRef.current === null) scrollToLine(pendingJumpRef.current);
+  }, [measuredRows, effectiveLineHeight, softWrap, webMeasured]);
+  useEffect(() => {
+    // Attachment runs in a layout effect, one render ahead of webActive on mount.
+    if (pendingJumpRef.current === null || webActive !== !!observedRef.current) return;
+    if (webActive && !webMeasured) return;
+    settleTimerRef.current = setTimeout(cancelPendingJump, 350);
+    return clearSettleTimer;
+  }, [focusRequest, webActive, webMeasured]);
+  const field = <View ref={setFieldRef} style={{ flex: 1, minWidth: 0, position: "relative" }}>
     {mirror}
-    <TextInput ref={input} accessibilityLabel="AsciiDoc source" multiline autoCapitalize="none" autoCorrect={false}
+    <TextInput ref={setInputRef} accessibilityLabel="AsciiDoc source" multiline autoCapitalize="none" autoCorrect={false}
       spellCheck={false} scrollEnabled={false} value={source} selection={selection}
       onKeyPress={({ nativeEvent }) => { enter.current = nativeEvent.key === "Enter" ? selection : null; }}
       onChangeText={raw => {
@@ -198,13 +283,13 @@ function SourceEditor({ theme, platform, source, selection, setSelection, onChan
         }
       }}
       onContentSizeChange={event => setHeight(event.nativeEvent.contentSize.height)}
-      style={{ ...mirrorLineStyle, flex: 1, minWidth: 0, minHeight: Math.max(height, metrics.totalRows * effectiveLineHeight + 16),
+      style={{ ...mirrorLineStyle, flex: 1, minWidth: 0, minHeight,
         textAlignVertical: "top", padding: 8, backgroundColor: theme.colors.surface0, borderWidth: 0 }} />
   </View>;
   const body = <View style={{ flexDirection: "row", flexGrow: 1,
     minWidth: softWrap ? 0 : Math.max(width, gutter + 32 + maxLength * styles.code.fontSize * 0.65) }}>
-    <Text accessible={false} style={{ ...styles.code, fontVariant: ["tabular-nums"], lineHeight, width: gutter,
-      paddingTop: 8, paddingRight: 8, textAlign: "right", color: theme.colors.foregroundMuted,
+    <Text accessible={false} style={{ ...styles.code, fontVariant: ["tabular-nums"], lineHeight: webActive ? effectiveLineHeight : lineHeight, width: gutter,
+      paddingTop: webActive && webPadding !== null ? webPadding.top : 8, paddingRight: 8, textAlign: "right", color: theme.colors.foregroundMuted,
       borderRightWidth: 1, borderColor: theme.colors.border }}>{metrics.labels}</Text>
     {field}
   </View>;

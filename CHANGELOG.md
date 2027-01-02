@@ -4,6 +4,13 @@ All notable changes to `adoc-panel` (Paseo AsciiDoc) are documented in this file
 
 The plugin uses `0.x.y` semantic versioning: major version zero marks a plugin whose public surface may still change between minor releases. The version is synchronized across [package.json](package.json), [package-lock.json](package-lock.json), [shared/contracts.ts](shared/contracts.ts) and this changelog.
 
+## [0.3.2] - 2027-01-02
+
+### Fixed
+
+- Added a web-only computed-style `<textarea>` measurer in `client/web.ts` (gated behind `Platform.OS === "web"` with automatic pure React Native mirror fallback on iOS and Android) so editor gutter line numbers always match the `<textarea>`'s actual rendered font, fractional content-box width via `ResizeObserver`, line height, and vertical padding even when host styles override `fontFamily`.
+- Fixed web editor height shrinking after deleting content, late `<textarea>` ref attachment via callback refs, zero-width resize cache invalidation, and delayed jump-to-line scroll settlement.
+
 ## [0.3.1] - 2027-01-02
 
 ### Fixed

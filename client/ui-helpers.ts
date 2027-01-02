@@ -179,6 +179,11 @@ export function measuredRowCount(measuredHeight: number, lineHeight: number): nu
   return Math.max(1, Math.round(measuredHeight / lineHeight));
 }
 
+export function replaceMeasuredRows(prev: readonly number[], next: readonly number[]): readonly number[] {
+  if (prev.length === next.length && prev.every((rows, i) => rows === next[i])) return prev;
+  return next.map(rows => Number.isFinite(rows) ? Math.max(1, Math.trunc(rows)) : 1);
+}
+
 export function applyMeasuredRowUpdates(
   prev: readonly number[], lineCount: number, updates: ReadonlyMap<number, number> | Iterable<readonly [number, number]>,
 ): readonly number[] {
