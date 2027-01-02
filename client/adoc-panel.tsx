@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
-import { Pressable, Text, View } from "react-native";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentRef } from "react";
+import { Pressable, Text, View, type LayoutChangeEvent, type TextStyle } from "react-native";
 import { useActionHandler, useActionScope, useSettings, type PluginFilePanelProps } from "@getpaseo/plugin/client";
 import { copyText, HtmlFrame, Icon, Loading, Markdown, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { z } from "zod";
@@ -10,8 +10,9 @@ import {
 import { AuthorMenu, Diagnostics, SegmentControl, ToolbarButton } from "./adoc-modals.tsx";
 import { useAdocDocument } from "./use-adoc-document";
 import {
-  buildGutterNumbers, errorMessage, formatVersionDiagnostic, getCursorLineCol, normalizeEditorInput, pane,
-  previewImageOrigins, row, smartEnterChange, stylesFor, wrap, type Selection, type Theme,
+  applyMeasuredRowUpdates, buildGutterNumbers, buildMeasuredGutter, errorMessage, formatVersionDiagnostic, getCursorLineCol,
+  measuredRowCount, normalizeEditorInput, pane, previewImageOrigins, row, smartEnterChange, stylesFor, wrap,
+  type Selection, type Theme,
 } from "./ui-helpers.ts";
 
 const fallbackSettings = AsciiDocSettingsSchema.parse({ safeMode: "secure" });
@@ -40,50 +41,139 @@ function Outline({ nodes, theme, line, jump }: { nodes: OutlineNode[]; theme: Th
   </ScrollView>;
 }
 
-function SourceEditor({ theme, source, selection, setSelection, onChange, softWrap, focusRequest }: {
-  theme: Theme; source: string; selection: Selection; setSelection(value: Selection): void;
+const MirrorLine = memo(function MirrorLine({ index, line, style, onMeasure }: {
+  index: number; line: string; style: TextStyle; onMeasure(index: number, event: LayoutChangeEvent): void;
+}) {
+  return <Text style={style} onLayout={event => onMeasure(index, event)}>{line.length > 0 ? line : " "}</Text>;
+});
+
+function SourceEditor({ theme, platform, source, selection, setSelection, onChange, softWrap, focusRequest }: {
+  theme: Theme; platform: string; source: string; selection: Selection; setSelection(value: Selection): void;
   onChange(value: string): void; softWrap: boolean; focusRequest: number;
 }) {
   const input = useRef<ComponentRef<typeof TextInput>>(null);
   const enter = useRef<Selection | null>(null);
   const nativeCaret = useRef<number | null>(null);
   const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
-  const styles = stylesFor(theme);
+  const styles = useMemo(() => stylesFor(theme, platform), [theme, platform]);
   const [width, setWidth] = useState(0);
   const [height, setHeight] = useState(0);
+  const [measuredRows, setMeasuredRows] = useState<readonly number[]>([]);
   const lineHeight = Math.ceil(styles.code.fontSize * 1.55);
-  const charWidth = styles.code.fontSize * 0.61;
   const lines = useMemo(() => source.split("\n"), [source]);
-  const gutter = Math.ceil(String(lines.length).length * charWidth) + 20;
-  const metrics = useMemo(() => {
-    if (!softWrap) return { labels: buildGutterNumbers(lines.length), max: lines.reduce((max, line) => Math.max(max, line.length), 0) };
-    const columns = Math.max(1, Math.floor((width - gutter - 16) / charWidth));
-    let count = 0;
-    const offsets: number[] = [];
-    const labels = lines.map((line, i) => {
-      offsets.push(count);
-      const rows = width > gutter + 16 ? Math.max(1, Math.ceil(line.length / columns)) : 1;
-      count += rows;
-      return String(i + 1) + "\n".repeat(rows - 1);
-    });
-    return { labels: labels.join("\n"), offsets, max: 0 };
-  }, [lines, width, gutter, charWidth, softWrap]);
+  const gutter = Math.ceil(String(lines.length).length * (styles.code.fontSize * 0.65)) + 20;
+  const [unitLineHeight, setUnitLineHeight] = useState(0);
+  const effectiveLineHeight = unitLineHeight > 0 ? unitLineHeight : lineHeight;
+  const effectiveLineHeightRef = useRef(effectiveLineHeight);
+  const linesLengthRef = useRef(lines.length);
+  const rawHeightsRef = useRef<number[]>([]);
+  const pendingIndicesRef = useRef(new Set<number>());
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useLayoutEffect(() => {
+    setUnitLineHeight(0);
+    setMeasuredRows(prev => prev.length ? [] : prev);
+    return () => {
+      if (flushTimerRef.current !== null) clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+      rawHeightsRef.current = [];
+      pendingIndicesRef.current.clear();
+    };
+  }, [lineHeight, styles.code.fontFamily, softWrap]);
+  useLayoutEffect(() => {
+    if (lines.length < linesLengthRef.current) {
+      rawHeightsRef.current.length = Math.min(rawHeightsRef.current.length, lines.length);
+      setMeasuredRows(prev => applyMeasuredRowUpdates(prev, lines.length, []));
+    }
+    linesLengthRef.current = lines.length;
+  }, [lines.length]);
+  const flushMeasurements = useCallback(() => {
+    flushTimerRef.current = null;
+    const lineCount = linesLengthRef.current;
+    const batch = new Map<number, number>();
+    for (const index of pendingIndicesRef.current) {
+      const rawHeight = rawHeightsRef.current[index];
+      if (rawHeight !== undefined) batch.set(index, measuredRowCount(rawHeight, effectiveLineHeightRef.current));
+    }
+    pendingIndicesRef.current.clear();
+    if (batch.size) setMeasuredRows(prev => applyMeasuredRowUpdates(prev, lineCount, batch));
+  }, []);
+  const onMeasure = useCallback((index: number, event: LayoutChangeEvent) => {
+    if (index >= linesLengthRef.current) return;
+    rawHeightsRef.current[index] = event.nativeEvent.layout.height;
+    pendingIndicesRef.current.add(index);
+    if (flushTimerRef.current === null) flushTimerRef.current = setTimeout(flushMeasurements, 0);
+  }, [flushMeasurements]);
+  const onMeasureUnit = useCallback((event: LayoutChangeEvent) => {
+    const unit = event.nativeEvent.layout.height;
+    if (Number.isFinite(unit) && unit > 0) setUnitLineHeight(unit);
+  }, []);
+  useLayoutEffect(() => {
+    effectiveLineHeightRef.current = effectiveLineHeight;
+    // The probe can arrive after some or all of the per-line layout events.
+    if (flushTimerRef.current !== null) clearTimeout(flushTimerRef.current);
+    rawHeightsRef.current.forEach((_, index) => pendingIndicesRef.current.add(index));
+    flushMeasurements();
+  }, [effectiveLineHeight, flushMeasurements]);
+  const mirrorLineStyle = useMemo(() => ({ ...styles.code, lineHeight }), [styles.code, lineHeight]);
+  const mirror = useMemo(() => (
+    <View key={`${lineHeight}:${styles.code.fontFamily}:${softWrap}`} pointerEvents="none" accessible={false}
+      accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
+      style={{ position: "absolute", top: 0, left: 0, right: 0, padding: 8, opacity: 0 }}>
+      <Text numberOfLines={1} style={[mirrorLineStyle, { position: "absolute", top: 0, left: 0 }]} onLayout={onMeasureUnit}>{" "}</Text>
+      {softWrap && lines.map((line, i) => <MirrorLine key={i} index={i} line={line} style={mirrorLineStyle} onMeasure={onMeasure} />)}
+    </View>
+  ), [softWrap, lineHeight, styles.code.fontFamily, lines, mirrorLineStyle, onMeasureUnit, onMeasure]);
+  const metrics = useMemo(() => softWrap
+    ? buildMeasuredGutter(lines.length, measuredRows)
+    : { labels: buildGutterNumbers(lines.length), offsets: undefined, totalRows: lines.length },
+    [softWrap, lines.length, measuredRows]);
+  const maxLength = useMemo(() => softWrap ? 0 : lines.reduce((max, line) => Math.max(max, line.length), 0), [softWrap, lines]);
+  // A jump can mount the editor before any mirror measurements are available.
+  const offsetsRef = useRef(metrics.offsets);
+  const pendingJumpRef = useRef<number | null>(null);
+  const programmaticScrollYRef = useRef<number | null>(null);
+  const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useLayoutEffect(() => { offsetsRef.current = metrics.offsets; }, [metrics.offsets]);
+  function scrollToLine(index: number) {
+    const offset = offsetsRef.current?.[index] ?? index;
+    const y = Math.max(0, (offset - 2) * effectiveLineHeightRef.current);
+    programmaticScrollYRef.current = y;
+    scroll.current?.scrollTo({ y, animated: false });
+  }
+  function cancelPendingJump() {
+    pendingJumpRef.current = null;
+    programmaticScrollYRef.current = null;
+    if (focusTimerRef.current !== null) clearTimeout(focusTimerRef.current);
+    focusTimerRef.current = null;
+  }
   useEffect(() => {
     if (!focusRequest) return;
     const index = getCursorLineCol(source, selection.start).line - 1;
-    const timer = setTimeout(() => {
+    pendingJumpRef.current = index;
+    focusTimerRef.current = setTimeout(() => {
+      focusTimerRef.current = null;
       input.current?.focus();
-      scroll.current?.scrollTo({ y: Math.max(0, ((metrics.offsets?.[index] ?? index) - 2) * lineHeight), animated: false });
+      scrollToLine(index);
     }, 0);
-    return () => clearTimeout(timer);
+    const settleTimer = setTimeout(() => {
+      pendingJumpRef.current = null;
+      programmaticScrollYRef.current = null;
+    }, 350);
+    return () => {
+      clearTimeout(settleTimer);
+      cancelPendingJump();
+    };
   }, [focusRequest]);
-  const body = <View style={{ flexDirection: "row", flexGrow: 1, minWidth: softWrap ? 0 : Math.max(width, gutter + 32 + metrics.max * charWidth) }}>
-    <Text accessible={false} style={{ ...styles.code, lineHeight, width: gutter, paddingTop: 8, paddingRight: 8, textAlign: "right",
-      color: theme.colors.foregroundMuted, borderRightWidth: 1, borderColor: theme.colors.border }}>{metrics.labels}</Text>
+  useEffect(() => {
+    if (pendingJumpRef.current !== null) scrollToLine(pendingJumpRef.current);
+  }, [measuredRows, effectiveLineHeight, softWrap]);
+  const field = <View style={{ flex: 1, minWidth: 0, position: "relative" }}>
+    {mirror}
     <TextInput ref={input} accessibilityLabel="AsciiDoc source" multiline autoCapitalize="none" autoCorrect={false}
       spellCheck={false} scrollEnabled={false} value={source} selection={selection}
       onKeyPress={({ nativeEvent }) => { enter.current = nativeEvent.key === "Enter" ? selection : null; }}
       onChangeText={raw => {
+        cancelPendingJump();
         const cursor = enter.current;
         enter.current = null;
         nativeCaret.current = null;
@@ -102,14 +192,30 @@ function SourceEditor({ theme, source, selection, setSelection, onChange, softWr
         // Native input may report the original paste/newline caret after the edit.
         const stale = next.start === nativeCaret.current && next.start === next.end;
         nativeCaret.current = null;
-        if (!stale && (next.start !== selection.start || next.end !== selection.end)) setSelection(next);
+        if (!stale && (next.start !== selection.start || next.end !== selection.end)) {
+          cancelPendingJump();
+          setSelection(next);
+        }
       }}
       onContentSizeChange={event => setHeight(event.nativeEvent.contentSize.height)}
-      style={{ ...styles.code, flex: 1, minWidth: 0, minHeight: height, lineHeight, textAlignVertical: "top", padding: 8,
-        backgroundColor: theme.colors.surface0, borderWidth: 0 }} />
+      style={{ ...mirrorLineStyle, flex: 1, minWidth: 0, minHeight: Math.max(height, metrics.totalRows * effectiveLineHeight + 16),
+        textAlignVertical: "top", padding: 8, backgroundColor: theme.colors.surface0, borderWidth: 0 }} />
+  </View>;
+  const body = <View style={{ flexDirection: "row", flexGrow: 1,
+    minWidth: softWrap ? 0 : Math.max(width, gutter + 32 + maxLength * styles.code.fontSize * 0.65) }}>
+    <Text accessible={false} style={{ ...styles.code, fontVariant: ["tabular-nums"], lineHeight, width: gutter,
+      paddingTop: 8, paddingRight: 8, textAlign: "right", color: theme.colors.foregroundMuted,
+      borderRightWidth: 1, borderColor: theme.colors.border }}>{metrics.labels}</Text>
+    {field}
   </View>;
   return <ScrollView ref={scroll} style={pane} contentContainerStyle={{ flexGrow: 1 }} onLayout={event => setWidth(event.nativeEvent.layout.width)}
-    keyboardShouldPersistTaps="handled">
+    scrollEventThrottle={16} onScrollBeginDrag={cancelPendingJump} onScroll={event => {
+      if (pendingJumpRef.current === null) return;
+      const expected = programmaticScrollYRef.current;
+      const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
+      const maxY = Math.max(0, contentSize.height - layoutMeasurement.height);
+      if (expected === null || Math.abs(contentOffset.y - Math.min(expected, maxY)) > 2) cancelPendingJump();
+    }} keyboardShouldPersistTaps="handled">
     {softWrap ? body : <ScrollView horizontal contentContainerStyle={{ flexGrow: 1 }} keyboardShouldPersistTaps="handled">{body}</ScrollView>}
   </ScrollView>;
 }
@@ -121,7 +227,7 @@ export function AdocPanel(props: PluginFilePanelProps & { onOpenSettings?: () =>
 function FilePanel(props: PluginFilePanelProps & { onOpenSettings?: () => void }) {
   const { tab, theme, layout, onOpenSettings } = props;
   const toast = useToast();
-  const styles = stylesFor(theme);
+  const styles = stylesFor(theme, layout.platform);
   const config = useSettings(asciidocSettings);
   // The SDK reparses settings on every render. Keep derived work stable until the stored revision changes.
   const revisionKey = config.status === "ready" ? config.revision : null;
@@ -218,7 +324,7 @@ function FilePanel(props: PluginFilePanelProps & { onOpenSettings?: () => void }
       <View style={{ ...pane, gap: 1, backgroundColor: theme.colors.border, flexDirection: settings.previewPosition === "left"
         ? stacked ? "column-reverse" : "row-reverse" : stacked ? "column" : "row" }}>
         {layoutMode !== "preview" && <View style={{ ...pane, backgroundColor: theme.colors.surface0 }}>
-          <SourceEditor theme={theme} source={source} selection={editor.selection} setSelection={editor.setSelection}
+          <SourceEditor theme={theme} platform={layout.platform} source={source} selection={editor.selection} setSelection={editor.setSelection}
             onChange={buffer.edit} softWrap={settings.softWrap} focusRequest={editor.focusRequest} />
         </View>}
         {layoutMode !== "editor" && <View style={{ ...pane, backgroundColor: theme.colors.surface0 }}>

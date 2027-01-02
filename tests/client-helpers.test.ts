@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { parseAsciiDoc } from "../shared/asciidoc-ast.ts";
 import { getCompletions } from "../shared/asciidoc-editing.ts";
@@ -6,12 +7,12 @@ import { INSPECTION_CATALOG, INSPECTION_CATEGORIES } from "../shared/asciidoc-in
 import { renderAsciiDocHtml } from "../shared/asciidoc-renderer.ts";
 import { PLUGIN_DISPLAY_NAME, PLUGIN_ID, PLUGIN_VERSION_LABEL } from "../shared/contracts.ts";
 import {
-  applyInspectionPreset, buildGutterNumbers, conversionTarget, createRequestGate, defaultConvertOutputPath,
-  formatTabCountLabel, formatVersionDiagnostic, getCursorLineCol, getOffsetForLine, getWorkspaceIndex,
-  indexWarning, insertText, invalidateWorkspaceIndex, mapPreviewLineToSource, mapSourceLineToPreview, normalizeEditorInput,
-  parseCustomAttributeInput, previewAnalysis, previewContent, previewImageOrigins, restoreFileEol, schedulePreview,
-  smartEnterChange, standaloneHtml, stripPreviewBridge, summarizeInspections, watchWorkspaceIndex, workspaceIndexKey,
-  type Preview, type PreviewFrame, type WorkspaceIndex,
+  applyInspectionPreset, applyMeasuredRowUpdates, buildGutterNumbers, buildMeasuredGutter, codeFontFamily, conversionTarget, createRequestGate,
+  defaultConvertOutputPath, formatTabCountLabel, formatVersionDiagnostic, getCursorLineCol, getOffsetForLine, getWorkspaceIndex,
+  indexWarning, insertText, invalidateWorkspaceIndex, mapPreviewLineToSource, mapSourceLineToPreview, measuredRowCount,
+  normalizeEditorInput, parseCustomAttributeInput, previewAnalysis, previewContent, previewImageOrigins, reconcileMeasuredRows,
+  restoreFileEol, schedulePreview, smartEnterChange, standaloneHtml, stripPreviewBridge, stylesFor, summarizeInspections,
+  watchWorkspaceIndex, workspaceIndexKey, type Preview, type PreviewFrame, type Theme, type WorkspaceIndex,
 } from "../client/ui-helpers.ts";
 
 test("stripPreviewBridge preserves content and reveals hidden panels without interactive controls", () => {
@@ -75,6 +76,128 @@ test("unwrapped gutter is built once per line count, even when line contents cha
   assert.equal(hits, 0);
   assert.equal(labels, "1\n2\n3");
   assert.equal(buildGutterNumbers(2), "1\n2");
+});
+
+test("codeFontFamily and stylesFor select native monospace fonts and default to the web stack", () => {
+  const theme = { colors: { foreground: "#111111" }, fontSize: { code: 15 } } as Theme;
+  const web = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace';
+  for (const [platform, expected] of [
+    ["ios", "Menlo"], ["android", "monospace"], ["web", web], [undefined, web], ["unknown", web],
+  ] as const) {
+    assert.equal(codeFontFamily(platform), expected, platform);
+    assert.equal(stylesFor(theme, platform).code.fontFamily, expected, platform);
+  }
+  assert.deepEqual(stylesFor(theme).code, { color: "#111111", fontSize: 15, fontFamily: web });
+});
+
+test("measuredRowCount rounds subpixel jitter and defaults invalid dimensions to one row", () => {
+  for (const [height, rows] of [[19, 1], [38, 2], [57, 3], [18.5, 1], [19.4, 1], [37.6, 2], [38.4, 2]]) {
+    assert.equal(measuredRowCount(height, 19), rows, `height ${height}`);
+  }
+  for (const invalid of [0, -19, NaN, Infinity]) {
+    assert.equal(measuredRowCount(invalid, 19), 1, `height ${invalid}`);
+    assert.equal(measuredRowCount(38, invalid), 1, `line height ${invalid}`);
+  }
+});
+
+test("measuredRowCount uses the scaled single-row probe rather than the nominal style height", () => {
+  assert.equal(measuredRowCount(54.6, 27.3), 2);
+  assert.equal(measuredRowCount(54.6, 21), 3);
+});
+
+test("cli.adoc: long lines 3 and 7 measured as one row leave no phantom gutter gaps", () => {
+  const rows = [19, 19, 19.4, 19, 19, 19, 19.4, 19, 19, 19].map(height => measuredRowCount(height, 19));
+  assert.deepEqual(buildMeasuredGutter(10, rows), {
+    labels: "1\n2\n3\n4\n5\n6\n7\n8\n9\n10", offsets: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], totalRows: 10,
+  });
+});
+
+test("buildMeasuredGutter reserves blank continuation rows and shifts offsets for real wraps", () => {
+  assert.deepEqual(buildMeasuredGutter(8, [1, 1, 2, 1, 1, 1, 3, 1]), {
+    labels: "1\n2\n3\n\n4\n5\n6\n7\n\n\n8", offsets: [0, 1, 2, 4, 5, 6, 7, 10], totalRows: 11,
+  });
+});
+
+test("buildMeasuredGutter defaults missing rows, ignores stale rows and normalizes invalid counts", () => {
+  assert.deepEqual(buildMeasuredGutter(0, [3]), { labels: "", offsets: [], totalRows: 0 });
+  assert.deepEqual(buildMeasuredGutter(2), { labels: "1\n2", offsets: [0, 1], totalRows: 2 });
+  assert.deepEqual(buildMeasuredGutter(3, [2]), { labels: "1\n\n2\n3", offsets: [0, 2, 3], totalRows: 4 });
+  assert.deepEqual(buildMeasuredGutter(2, [1, 2, 3]), { labels: "1\n2\n", offsets: [0, 1], totalRows: 3 });
+  assert.deepEqual(buildMeasuredGutter(6, [0, -2, NaN, Infinity, 0.5, 2.9]), {
+    labels: "1\n2\n3\n4\n5\n6\n", offsets: [0, 1, 2, 3, 4, 5], totalRows: 7,
+  });
+});
+
+test("applyMeasuredRowUpdates consumes a single-pass batch and applies the last update per line", () => {
+  const prev = Object.freeze([2, 1, 3]);
+  function* updates(): Iterable<readonly [number, number]> {
+    yield [0, 2];
+    yield [1, 4];
+    yield [4, 2];
+    yield [0, 1];
+    yield [1, 3];
+  }
+  assert.deepEqual(applyMeasuredRowUpdates(prev, 5, updates()), [1, 3, 3, 1, 2]);
+});
+
+test("applyMeasuredRowUpdates preserves identity for empty or unchanged batches, including implicit rows", () => {
+  const prev = [2, 1];
+  assert.equal(applyMeasuredRowUpdates(prev, 2, []), prev);
+  assert.equal(applyMeasuredRowUpdates(prev, 5, new Map([[0, 2], [1, 1], [4, 1]])), prev);
+  assert.equal(applyMeasuredRowUpdates(prev, 2, [[-1, 4], [2, 5], [NaN, 2]]), prev);
+});
+
+test("applyMeasuredRowUpdates trims deleted lines and normalizes only in-bounds updates", () => {
+  const prev = [3, 3, 3, 3, 3];
+  assert.deepEqual(applyMeasuredRowUpdates(prev, 2, []), [3, 3]);
+  assert.deepEqual(applyMeasuredRowUpdates(prev, 4, new Map([
+    [-1, 5], [0, NaN], [1, -3], [2, 0], [3, 2.9], [4, 4],
+  ])), [1, 1, 1, 2]);
+  const empty: number[] = [];
+  assert.equal(applyMeasuredRowUpdates(empty, 0, [[0, 2]]), empty);
+  assert.deepEqual(applyMeasuredRowUpdates(prev, 0, [[0, 2]]), []);
+  assert.deepEqual(applyMeasuredRowUpdates(prev, -1, []), []);
+});
+
+test("reconcileMeasuredRows updates one line immutably and reuses state for no-ops", () => {
+  const prev = [2, 1, 3];
+  assert.deepEqual(reconcileMeasuredRows(prev, 3, 1, 4), [2, 4, 3]);
+  assert.deepEqual(prev, [2, 1, 3]);
+  assert.equal(reconcileMeasuredRows(prev, 3, 2, 3), prev);
+  assert.equal(reconcileMeasuredRows(prev, 5, 4, 1), prev);
+  assert.deepEqual(reconcileMeasuredRows(prev, 5, 4, 2), [2, 1, 3, 1, 2]);
+});
+
+test("reconcileMeasuredRows trims deleted lines and ignores out-of-bounds measurements", () => {
+  const prev = [2, 1, 3];
+  assert.equal(reconcileMeasuredRows(prev, 3, -1, 4), prev);
+  assert.equal(reconcileMeasuredRows(prev, 3, 3, 4), prev);
+  assert.deepEqual(reconcileMeasuredRows(prev, 2, 0, 2), [2, 1]);
+  assert.deepEqual(reconcileMeasuredRows(prev, 2, 2, 4), [2, 1]);
+  assert.deepEqual(reconcileMeasuredRows(prev, 0, 0, 4), []);
+  assert.deepEqual(reconcileMeasuredRows(prev, -1, 0, 4), []);
+  assert.deepEqual(prev, [2, 1, 3]);
+});
+
+test("SourceEditor uses measured gutter rows instead of estimating wraps from character counts", () => {
+  const panel = readFileSync(new URL("../client/adoc-panel.tsx", import.meta.url), "utf8");
+  const editor = panel.match(/^function SourceEditor\b[\s\S]*?^}$/m)?.[0];
+  assert.ok(editor, "SourceEditor function not found");
+  assert.match(editor, /setTimeout\(flushMeasurements, 0\)/);
+  assert.match(editor, /applyMeasuredRowUpdates\(prev, lineCount, batch\)/);
+  assert.doesNotMatch(editor, /\breconcileMeasuredRows\s*\(/);
+  assert.match(editor, /<Text\b[^>]*numberOfLines=\{1\}[^>]*onLayout=\{onMeasureUnit\}[^>]*>\{" "\}<\/Text>/);
+  assert.match(editor, /\bmeasuredRowCount\(rawHeight, effectiveLineHeightRef\.current\)/);
+  assert.match(editor, /rawHeightsRef\.current\.forEach\([\s\S]*?flushMeasurements\(\)/);
+  assert.match(editor, /metrics\.totalRows \* effectiveLineHeight/);
+  assert.match(editor, /pendingJumpRef\.current = index/);
+  assert.match(editor, /if \(pendingJumpRef\.current !== null\) scrollToLine\(pendingJumpRef\.current\);\s*\}, \[measuredRows, effectiveLineHeight, softWrap\]/);
+  assert.match(editor, /onChangeText=\{raw => \{\s*cancelPendingJump\(\)/);
+  assert.match(editor, /onSelectionChange=[\s\S]*?cancelPendingJump\(\);\s*setSelection\(next\)/);
+  assert.match(editor, /onScrollBeginDrag=\{cancelPendingJump\}/);
+  assert.match(editor, /onScroll=\{event => \{[\s\S]*?programmaticScrollYRef\.current[\s\S]*?cancelPendingJump\(\)/);
+  assert.match(editor, /\bbuildMeasuredGutter\s*\(/);
+  assert.doesNotMatch(editor, /Math\.ceil\s*\(\s*line\.length\s*\/\s*columns\s*\)/);
 });
 
 test("line sync round-trips root lines and disambiguates included files and conditionals", () => {
