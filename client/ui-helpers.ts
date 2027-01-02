@@ -76,7 +76,13 @@ export function defaultConvertOutputPath(filePath: string, pasted: boolean): str
   return /\.(?:md|markdown)$/i.test(path) ? path.replace(/\.(?:md|markdown)$/i, ".adoc") : `${path}.adoc`;
 }
 
-export function stylesFor(theme: Theme) {
+export function codeFontFamily(platform?: string): string {
+  if (platform === "ios") return "Menlo";
+  if (platform === "android") return "monospace";
+  return 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace';
+}
+
+export function stylesFor(theme: Theme, platform?: string) {
   const c = theme.colors;
   const text = { color: c.foreground, fontSize: theme.fontSize?.base ?? 14 };
   return {
@@ -85,7 +91,7 @@ export function stylesFor(theme: Theme) {
     versionBadge: { color: c.foregroundMuted, backgroundColor: c.surface2, borderColor: c.border, borderWidth: 1,
       borderRadius: 999, paddingHorizontal: 6, paddingVertical: 2, fontSize: theme.fontSize?.sm ?? 12, alignSelf: "flex-start" },
     title: { ...text, fontWeight: "600" },
-    code: { color: c.foreground, fontFamily: "monospace", fontSize: theme.fontSize?.code ?? 13 },
+    code: { color: c.foreground, fontFamily: codeFontFamily(platform), fontSize: theme.fontSize?.code ?? 13 },
     input: { ...text, backgroundColor: c.surface1, borderColor: c.border, borderWidth: 1, borderRadius: 6, padding: 9 },
     bar: { ...row, padding: 6, backgroundColor: c.surface1, borderBottomColor: c.border, borderBottomWidth: 1 },
     item: { padding: 10, gap: 4, borderColor: c.border, borderBottomWidth: 1 },
@@ -166,6 +172,48 @@ export function buildGutterNumbers(lineCount: number) {
     gutter = { count: lineCount, labels: Array.from({ length: lineCount }, (_, i) => i + 1).join("\n") };
   }
   return gutter.labels;
+}
+
+export function measuredRowCount(measuredHeight: number, lineHeight: number): number {
+  if (!Number.isFinite(measuredHeight) || !Number.isFinite(lineHeight) || lineHeight <= 0) return 1;
+  return Math.max(1, Math.round(measuredHeight / lineHeight));
+}
+
+export function applyMeasuredRowUpdates(
+  prev: readonly number[], lineCount: number, updates: ReadonlyMap<number, number> | Iterable<readonly [number, number]>,
+): readonly number[] {
+  if (lineCount <= 0) return prev.length ? [] : prev;
+  // Copy only on shrink or the first change, even for a single-use iterator.
+  let next = prev.length > lineCount ? prev.slice(0, lineCount) : undefined;
+  for (const [index, rows] of updates) {
+    if (!Number.isInteger(index) || index < 0 || index >= lineCount) continue;
+    const nextRows = Math.max(1, Math.trunc(rows) || 1);
+    if (!next) {
+      if ((prev[index] ?? 1) === nextRows) continue;
+      next = prev.slice();
+      while (next.length < lineCount) next.push(1);
+    }
+    next[index] = nextRows;
+  }
+  return next ?? prev;
+}
+
+export function reconcileMeasuredRows(prev: readonly number[], lineCount: number, index: number, rows: number): readonly number[] {
+  return applyMeasuredRowUpdates(prev, lineCount, [[index, rows]]);
+}
+
+export function buildMeasuredGutter(lineCount: number, measuredRows?: readonly number[]) {
+  const labels: string[] = [];
+  const offsets: number[] = [];
+  let totalRows = 0;
+  for (let i = 0; i < lineCount; i++) {
+    const measured = measuredRows?.[i] ?? 1;
+    const rows = Number.isFinite(measured) && measured >= 1 ? Math.trunc(measured) : 1;
+    offsets.push(totalRows);
+    totalRows += rows;
+    labels.push(String(i + 1) + "\n".repeat(rows - 1));
+  }
+  return { labels: labels.join("\n"), offsets, totalRows };
 }
 
 export function getCursorLineCol(text: string, offset: number) {
