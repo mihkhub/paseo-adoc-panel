@@ -4,6 +4,14 @@ All notable changes to `adoc-panel` (Paseo AsciiDoc) are documented in this file
 
 The plugin uses `0.x.y` semantic versioning: major version zero marks a plugin whose public surface may still change between minor releases. The version is synchronized across [package.json](package.json), [package-lock.json](package-lock.json), [shared/contracts.ts](shared/contracts.ts) and this changelog.
 
+## [0.3.1] - 2027-01-02
+
+### Fixed
+
+- Replaced the hardcoded character-width soft-wrap row estimator in the AsciiDoc source editor with a pure React Native measured per-line mirror gutter so line numbers stay aligned with wrapped and unwrapped lines across web, iOS, and Android.
+- Added platform-aware monospace font selection (`Menlo` on iOS, `monospace` on Android, system monospace stack on web/desktop) with tabular gutter digits and a 1-row baseline height probe for OS font scaling and zoom.
+- Batched layout measurements in O(N) single-copy updates and corrected async jump-to-line scrolling once wrapped line heights settle, cancelling cleanly on user edits, selection changes, or manual scrolling.
+
 ## [0.3.0] - 2026-12-31
 
 ### Added

@@ -74,7 +74,7 @@ In a workspace composer, `/asciidoc` or `/asciidoc index` opens the explorer, `/
 
 ## Settings
 
-Open **Settings → Plugins → AsciiDoc**. The `asciidoc-settings` document is stored per host, not per repository. A header card at the top shows `Paseo AsciiDoc v0.3.0`, the plugin ID and host/platform info, with one-tap **Copy info** and a **Changelog** link. Inspections are grouped into collapsible categories with active rule counts, rule search and **All**, **Errors only** and **None** presets. Add custom attributes as `:key: value` and choose **Apply** (use **Edit** to revise an existing entry). **Reset** asks for confirmation before replacing host preferences. The defaults and accepted values come from [shared/contracts.ts](shared/contracts.ts).
+Open **Settings → Plugins → AsciiDoc**. The `asciidoc-settings` document is stored per host, not per repository. A header card at the top shows `Paseo AsciiDoc v0.3.1`, the plugin ID and host/platform info, with one-tap **Copy info** and a **Changelog** link. Inspections are grouped into collapsible categories with active rule counts, rule search and **All**, **Errors only** and **None** presets. Add custom attributes as `:key: value` and choose **Apply** (use **Edit** to revise an existing entry). **Reset** asks for confirmation before replacing host preferences. The defaults and accepted values come from [shared/contracts.ts](shared/contracts.ts).
 
 | Setting | Default | Meaning |
 | --- | --- | --- |

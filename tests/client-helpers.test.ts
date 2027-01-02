@@ -365,7 +365,7 @@ test("failed or invalidated scans never poison or evict a fresh index", async ()
 
 test("formatVersionDiagnostic joins plugin identity with optional host and platform metadata", () => {
   const base = `${PLUGIN_DISPLAY_NAME} ${PLUGIN_VERSION_LABEL} (${PLUGIN_ID})`;
-  assert.equal(base, "Paseo AsciiDoc v0.3.0 (adoc-panel)");
+  assert.equal(base, "Paseo AsciiDoc v0.3.1 (adoc-panel)");
   assert.equal(formatVersionDiagnostic(), base);
   assert.equal(formatVersionDiagnostic(undefined, undefined), base);
   assert.equal(formatVersionDiagnostic("   ", "\t"), base);
